@@ -559,9 +559,11 @@ def bot_info(name: str, home: pathlib.Path) -> dict:
     look = (meta.get("ui_meta") or {}).get("hermes-bots") or {}
     avatar = home / "assets" / "avatar.png"
     stamp = int(avatar.stat().st_mtime) if avatar.exists() else None
+    # `group` is an optional label (a company, a team, "Personal") the app can use to put bots in sections.
     return {"profile": name, "title": (look.get("title") or "").strip() or None,
             "description": meta.get("description"), "pinned": bool(look.get("pinned")),
-            "hidden": bool(look.get("hidden")), "avatar": stamp, **voice_prefs(name)}
+            "hidden": bool(look.get("hidden")), "group": str(look.get("group") or "").strip() or None,
+            "avatar": stamp, **voice_prefs(name)}
 
 
 def read_yaml(path: pathlib.Path) -> dict:
@@ -11757,6 +11759,9 @@ class Handler(BaseHTTPRequestHandler):
         # Hermes' own hide flag, so a bot hidden here is hidden in Hermes too, and the other way round.
         if isinstance(fields.get("hidden"), bool):
             look["hidden"] = fields["hidden"]
+        # A blank group takes the bot out of its section.
+        if isinstance(fields.get("group"), str):
+            look["group"] = fields["group"].strip()[:40]
         update_profile(home, description=str(description)[:2000] if description is not None else None,
                        look=look or None)
         self.json(200, {"ok": True})
