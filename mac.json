@@ -1,9 +1,9 @@
 {
  "version": "1.4",
- "build": 43,
- "file": "Hermit-1.4-43.dmg",
- "sha256": "be06c161f1f33c3b872044084caa23a808be618bf56de37dd45ff3f2135a470f",
- "notes": "Tap a picture to open it full screen, swipe through the message's pictures, zoom where you tap, and save or share it.",
- "size": 29527034,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-43/Hermit-1.4-43.dmg"
+ "build": 44,
+ "file": "Hermit-1.4-44.dmg",
+ "sha256": "66b38ab2f52c9f9992458ca1d197f3c497a1aaa909718abb141f58557b5e930b",
+ "notes": "Dictation sends at once, bots answer with cards you can see, and routines report back as cards.",
+ "size": 29555244,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-44/Hermit-1.4-44.dmg"
 }
