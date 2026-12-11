@@ -4125,6 +4125,10 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
             if not (need := card_need(content)):
                 continue
             answers = set(need.pop("answers"))
+            # The card itself, so the app can show it and its buttons even where the chat can't: a compacted
+            # chat hides the card's row, and a busy one leaves it past the rows the app loads.
+            if len(content or "") <= FULL_CARD_CHARS and (full := stored_card(content)):
+                need["full"] = full
             # From the turn that just ended: nothing said by you since, at most its own reply after it,
             # and recent. An older card still waits in the inbox, but it isn't this reply's question.
             fresh = not said and replies_since <= 1 and now - float(stamp or 0) <= FRESH_CARD_SECONDS
@@ -4158,6 +4162,8 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
 
 
 NEEDS_WINDOW = 400
+# A waiting card bigger than this goes to the app by its title alone, as before.
+FULL_CARD_CHARS = 16_000
 OLDER_ROWS = 5000
 
 
