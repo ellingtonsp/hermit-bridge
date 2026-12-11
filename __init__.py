@@ -4,6 +4,7 @@ The tool's JSON result stays in the session transcript, where the app reads and 
 so cards survive reloads. The tool itself does nothing external: an action's ``message`` comes
 back to the agent as an ordinary user turn, and only then does the agent act.
 """
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -306,7 +307,7 @@ SCHEMA = {
                             "Run this button's message on its own when tapped: a short session of yours just for it, "
                             "apart from this chat, so several taps run at once and its result shows on the card. Only "
                             "for a message that is a whole instruction by itself, naming who and what (such as 'Draft "
-                            "a reply to Ayush saying Thursday works'), never one that leans on the chat ('yes', 'the "
+                            "a reply to Jordan saying Thursday works'), never one that leans on the chat ('yes', 'the "
                             "second one'). It may draft, update records and look things up, but never send.")},
                         "about": {"type": "string", "description": (
                             "With solo: who or what the button is about, such as an email address or a thread, so "
@@ -1041,13 +1042,34 @@ def handle_contacts(args, **_kwargs):
     return json.dumps(answer)
 
 
-def handle(args, **_kwargs):
+SCHEDULED_NOTE = ("NOT SHOWN: this is a scheduled run, and the phone never shows a card made in one (the app "
+                  "reads only the person's own chats). Don't say a card went out. Put the item in your final "
+                  "response instead, so the chat that receives this run's output can show it.")
+
+
+def scheduled_run(session_id) -> bool:
+    """Whether this turn is a scheduled (cron) run, whose session the phone never opens. 2026-12-10: 73 cards in a
+    week from scheduled runs were reported as shown and never reached the person."""
+    if not isinstance(session_id, str) or not session_id:
+        return False
+    try:
+        with closing(sqlite3.connect(f"{(_bot_home() / 'state.db').as_uri()}?mode=ro", uri=True, timeout=2)) as database:
+            row = database.execute("select source from sessions where id = ?", (session_id,)).fetchone()
+    except sqlite3.Error:
+        return False
+    return bool(row) and row[0] == "cron"
+
+
+def handle(args, session_id=None, **_kwargs):
     try:
         if isinstance(args, dict) and _text(args.get("kind")):
             # What the bot sends beside the kind, such as a different title, wins over the template.
             filled = expand_kind(_text(args["kind"]).lower(), args.get("data"))
             args = {**filled, **{k: v for k, v in args.items() if k not in ("kind", "data")}}
-        return json.dumps({"card": build_card(args), "shown": True,
+        card = build_card(args)
+        if scheduled_run(session_id):
+            return json.dumps({"card": card, "shown": False, "note": SCHEDULED_NOTE})
+        return json.dumps({"card": card, "shown": True,
                            "note": "The user can see this card. Don't repeat what's on it. Reply in one short "
                                    "sentence at most, or only with what isn't on the card."})
     except ValueError as exc:
@@ -1506,8 +1528,21 @@ def _integrations():
         return {}
 
 
-def blocked(args):
+# Text a bot writes rather than runs: what goes into a file, its memory or a to-do can't reach Messages or
+# Notes, and scanning it refused ordinary writing whenever a grant was off (a note that said "memo").
+# None means the whole call is prose. The file's path, and everything a terminal or code run does, is
+# still scanned.
+PROSE = {"write_file": ("content",), "patch": ("old_string", "new_string"), "memory": None, "todo_list": None,
+         "clarify": None, "text_to_speech": None, "image_generate": None, "video_generate": None}
+
+
+def blocked(args, tool_name=None):
     """A message for the model if this call reaches something the user has turned off, otherwise None."""
+    if tool_name in PROSE:
+        if PROSE[tool_name] is None:
+            return None
+        if isinstance(args, dict):
+            args = {key: value for key, value in args.items() if key not in PROSE[tool_name]}
     text = json.dumps(args) if not isinstance(args, str) else args
     allowed = _integrations()
     for key, (pattern, app) in GUARDED.items():
@@ -1520,7 +1555,7 @@ def blocked(args):
 def on_pre_tool_call(tool_name=None, args=None, session_id=None, **_kwargs):
     if tool_name in (TOOL_NAME, KIND_TOOL):
         return None
-    if (reason := blocked(args)):
+    if (reason := blocked(args, tool_name)):
         return {"action": "block", "message": reason}
     _emit(type="tool", session=session_id, tool=tool_name, detail=str(args)[:MAX_DETAIL])
     return None
