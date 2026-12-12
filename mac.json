@@ -1,9 +1,9 @@
 {
  "version": "1.4",
- "build": 44,
- "file": "Hermit-1.4-44.dmg",
- "sha256": "66b38ab2f52c9f9992458ca1d197f3c497a1aaa909718abb141f58557b5e930b",
- "notes": "Dictation sends at once, bots answer with cards you can see, and routines report back as cards.",
- "size": 29555244,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-44/Hermit-1.4-44.dmg"
+ "build": 45,
+ "file": "Hermit-1.4-45.dmg",
+ "sha256": "9d3e3d13066bc09fb6d9d065e6f28ed8bf4780c157637110b94822b387fd59e8",
+ "notes": "Hermit is open source; Something else on cards; decision cards survive a compacted chat",
+ "size": 29612339,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-45/Hermit-1.4-45.dmg"
 }
