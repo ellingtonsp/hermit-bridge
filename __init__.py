@@ -1538,6 +1538,13 @@ PROSE = {"write_file": ("content",), "patch": ("old_string", "new_string"), "mem
 
 def blocked(args, tool_name=None):
     """A message for the model if this call reaches something the user has turned off, otherwise None."""
+    # The board is pure writing too. A kanban tool puts its prose in the board database, which no app
+    # reads, yet while a grant was off the scan refused card comments and notes that said a guarded
+    # word, so unattended runs lost their handoffs. The family is exempt by prefix, so a board tool
+    # added tomorrow is exempt too. What a bot runs is still scanned: the terminal is how a call
+    # reaches the apps.
+    if tool_name and tool_name.startswith("kanban_"):
+        return None
     if tool_name in PROSE:
         if PROSE[tool_name] is None:
             return None
