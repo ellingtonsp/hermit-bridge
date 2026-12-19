@@ -172,8 +172,10 @@ SILENT_REPLIES = {"[SILENT]", "NO_REPLY", "NO_REPLY.", "[NO_REPLY]"}
 
 def hide_silence_rows(body: bytes) -> bytes:
     """The gateway keeps a bare silence token in the stored chat on purpose (turn alternation) and only
-    suppresses delivery. Mark those rows hidden, the same way the dashboard marks scaffold rows, so the
-    app's chat list skips them. Only assistant rows that are exactly a token; anything unparsable passes through."""
+    suppresses delivery. Mark those rows hidden, the same way the dashboard marks scaffold rows, and empty
+    their text: app builds that ignore the mark on a bot's row skip an empty one, where "[SILENT]" showed
+    in the chat and the inbox. The row itself stays, so the app's offset paging still counts it. Only
+    assistant rows that are exactly a token; anything unparsable passes through."""
     try:
         page = json.loads(body)
         rows = page.get("data") if isinstance(page, dict) else None
@@ -184,6 +186,7 @@ def hide_silence_rows(body: bytes) -> bytes:
             if (isinstance(row, dict) and row.get("role") == "assistant" and isinstance(row.get("content"), str)
                     and row["content"].strip() in SILENT_REPLIES and not row.get("tool_calls")):
                 row["display_kind"] = "hidden"
+                row["content"] = ""
                 changed = True
         return json.dumps(page).encode() if changed else body
     except (ValueError, TypeError, AttributeError):

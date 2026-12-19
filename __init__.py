@@ -127,7 +127,9 @@ ROUTINE_GUIDE = (
     "output such as P1 or item 3. Never invent a question to offer help: what you could do next is a button "
     "on the first card. At most two cards. Lay each out yourself with app, title and blocks. Then reply in one sentence that "
     "leads with what matters most, since it's what the notification says, and don't repeat the card. If "
-    "nothing here needs the user's attention, send no card and say so in one short line."
+    "the output has a CARD line or anything that needs the user's go-ahead, card it: never answer those with "
+    "silence. If nothing here is new or needs the user's attention, send no card and reply exactly [SILENT], "
+    "which nobody sees, rather than a line saying so."
 )
 
 TOOL_NAME = "hermes_card"
