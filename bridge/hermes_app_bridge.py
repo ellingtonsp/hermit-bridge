@@ -7647,7 +7647,9 @@ def tidings_state() -> dict:
     return {"on": saved.get("on") is not False, "web": saved.get("web") is True,
             # Calendar and Reminders are Watching's switches now, shared with everything that watches.
             "calendar": watching_on("calendar"), "reminders": watching_on("reminders"),
-            "allowed": [name for name in saved.get("allowed") or [] if isinstance(name, str)],
+            # A bot that's gone can't read a feed or take a card's action, so a profile that was deleted
+            # drops out of the saved list on read, and the next save writes the clean list back.
+            "allowed": sorted({name for name in saved.get("allowed") or [] if isinstance(name, str) and name in homes()}),
             "model": model, "cards": [card for card in saved.get("cards") or [] if isinstance(card, dict)],
             "closed": saved.get("closed") if isinstance(saved.get("closed"), dict) else {},
             "ran": saved.get("ran"), "problem": saved.get("problem"),
