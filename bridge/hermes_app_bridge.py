@@ -117,6 +117,8 @@ GOG = tool_path("gog")
 GOG_ENV = HOME / "scripts/gog_env.sh"
 MAIL_SENT = STATE / "mail-sent.json"
 INVITES_SENT = STATE / "invites-sent.json"
+# Models to offer in the picker's short list without being any bot's model: [{"provider": ..., "model": ...}].
+PICKER_EXTRAS = STATE / "picker-models.json"
 INBOX = STATE / "inbox.json"
 VOICE_PREFS = STATE / "voice-prefs.json"
 FILE_HISTORY = STATE / "file-history"
@@ -6499,6 +6501,28 @@ def configured_models() -> list[dict]:
     return list(found.values())
 
 
+def picker_models() -> list[dict]:
+    """The picker's short list: the bots' own models, then any kept there on purpose. Only the picker
+    gets the extras; other features that use the bots' models are unchanged."""
+    found = {(m["provider"], m["model"]): m for m in configured_models()}
+    for entry in picker_extras():
+        found.setdefault((entry["provider"], entry["model"]), entry)
+    return list(found.values())
+
+
+def picker_extras() -> list[dict]:
+    """Models someone chose to keep in the short list, such as one being tried out. Listing one only
+    offers it: picking it still goes through Hermes, and no bot's model changes."""
+    try:
+        raw = json.loads(PICKER_EXTRAS.read_text()) if PICKER_EXTRAS.exists() else []
+    except ValueError:
+        return []
+    entries = raw.get("models", []) if isinstance(raw, dict) else raw
+    return [{"provider": e["provider"], "model": e["model"]} for e in entries if isinstance(e, dict)
+            and isinstance(e.get("provider"), str) and isinstance(e.get("model"), str)
+            and model_choice_ok(e["model"], e["provider"])]
+
+
 def set_model(profile: str, model: str, provider: str, confirmed: bool) -> dict:
     """Uses Hermes's own profile editor, so its expensive-model and data-policy check still applies.
     A guarded pick writes nothing and comes back with a message for the person to confirm."""
@@ -11536,7 +11560,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/models/configured":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
-            return self.json(200, {"models": configured_models()})
+            return self.json(200, {"models": picker_models()})
         if url.path == "/links":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
