@@ -731,6 +731,19 @@ def gateway_rpc(method: str, home: pathlib.Path | None = None, **params):
     return asyncio.run(call())
 
 
+def gateway_starting() -> bool:
+    """True while Hermes's own gateway is starting, stopping or restarting."""
+    async def ask():
+        (await open_gateway(HOME))
+    try:
+        asyncio.run(ask())
+    except GatewayUnavailable:
+        return True
+    except Exception:  # anything else isn't a restart, so the failure stands as it is
+        return False
+    return False
+
+
 def is_standalone(home: pathlib.Path) -> bool:
     gateway = read_yaml(home / "config.yaml").get("gateway")
     return isinstance(gateway, dict) and bool(gateway.get("standalone"))
@@ -4802,7 +4815,8 @@ def projects_view() -> dict:
                        "summary": (kept.get("summary") or {}).get("text"),
                        "suggested_type": kept.get("suggested_type") if not kept.get("type") else None,
                        "area": kept.get("area") if kept.get("area") in store["areas"] else None,
-                       "stage": shown_stage(kept, store) if kept else None})
+                       "stage": shown_stage(kept, store) if kept else None,
+                       "due": project_due(kept, store["areas"].get(kept.get("area") or ""))})
         if with_areas:
             # Quiet goes by new cards, not by the owner tidying it.
             result[-1]["state"] = effective_state(kept, seen.get("at") or float(kept.get("created") or 0), store)
@@ -5626,6 +5640,7 @@ def mirror_projects(changes: list[tuple[str, str, bool]], bots: list[str]) -> No
 
 AREA_QUIET_DAYS = 10
 AREA_STAGES = 8
+AREA_SORTS = ("next", "stage", "recent")
 PULSE_DAYS = 14
 PULSE_ITEMS = 60
 SUGGESTION_KINDS = ("area", "project", "merge", "archive", "move")
@@ -5646,6 +5661,11 @@ def clean_area(value: dict) -> dict:
             "stages": stages, "bots": [b for b in value.get("bots") or [] if isinstance(b, str)][:8],
             "quiet_days": quiet if isinstance(quiet, int) and not isinstance(quiet, bool) and 0 <= quiet <= 90
             else AREA_QUIET_DAYS,
+            # What keeps a project out of Quiet, and how its projects are listed. Empty until the owner chooses,
+            # so an area that gains a source of truth starts going by its dates.
+            "quiet_by": value.get("quiet_by") if value.get("quiet_by") in ("cards", "record") else "",
+            "sort": value.get("sort") if value.get("sort") in AREA_SORTS else "",
+            "next_up": value.get("next_up") is not False,
             "bots_add": value.get("bots_add") is True,
             # Its bots prepare what's open on the owner's side, ready to approve.
             "prepares": value.get("prepares") is True,
@@ -5752,6 +5772,59 @@ def record_stage(record: dict | None) -> str | None:
     found = next((f for f in fields if label(f) in STAGE_LABELS), None) \
         or next((f for f in fields if re.search(r"\b(stage|status|pipeline)\b", label(f))), None)
     return " ".join(str(found["value"]).split())[:24] if found else None
+
+
+DUE_FORMATS = ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%d %B %Y", "%d %b %Y")
+FINISHED_STAGE = re.compile(r"(closed|won|lost|cancel).*|done|completed?|dead|inactive|not active|archived|abandoned|"
+                            r"rejected|declined", re.IGNORECASE)
+
+
+def record_date(value) -> str | None:
+    """A field that holds a date and nothing else, as YYYY-MM-DD. A sentence with a date in it isn't one."""
+    text = " ".join(str(value or "").split())
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}.{0,16}", text):
+        text = text[:10]
+    for form in DUE_FORMATS:
+        try:
+            return datetime.datetime.strptime(text, form).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def project_due(project: dict, area: dict | None) -> dict | None:
+    """When a project is next due and what for, copied from its row in the area's source of truth. Nothing for an
+    area with no source of truth, a row with no next date, or one that's finished."""
+    if not (area or {}).get("record"):
+        return None
+    record = project_record(project, area)
+    if FINISHED_STAGE.fullmatch(record_stage(record) or ""):
+        return None
+    fields = [(str(f.get("label") or "").strip().lower(), f.get("value")) for f in (record or {}).get("fields") or []]
+    # Whatever its system calls it: Next Touch, Next Step Due, Follow-up Date, Due Date. Never Last Contact.
+    found = next((date for word in ("next", "follow", "due", "deadline") for label, value in fields
+                  if word in label and "last" not in label and (date := record_date(value))), None)
+    if not found:
+        return None
+    text = next((" ".join(str(value or "").split()) for label, value in fields
+                 if "next" in label and not record_date(value)), "")
+    # Bots sign and date their notes there, which would fill the line before it says anything.
+    text = re.sub(r"^(\[[^\]]*\]\s*)+", "", text)
+    text = re.sub(r"^\d{4}-\d{2}-\d{2}(\s+\d{1,2}:\d{2}(\s?[AP]M)?(\s+[A-Z]{2,4})?)?\s*[—–:-]\s*", "", text)
+    if text.lower() in ("(empty)", "—", "-", "none", "n/a"):
+        text = ""
+    return {"date": found, "text": clipped(text, 160), "checked": record.get("at")}
+
+
+def area_quiet_by(area: dict) -> str:
+    """"record" also counts the next date in the source of truth, "cards" only new cards."""
+    return (area.get("quiet_by") or "record") if area.get("record") else "cards"
+
+
+def area_sort(area: dict) -> str:
+    """By next date needs a source of truth to have dates from."""
+    usual = "next" if area.get("record") else "stage"
+    return usual if not area.get("record") and area.get("sort") == "next" else area.get("sort") or usual
 
 
 def shown_stage(project: dict, store: dict) -> str | None:
@@ -5927,10 +6000,13 @@ def read_records_due(now: float | None = None) -> None:
 
 
 def effective_state(project: dict, at: float, store: dict) -> str:
-    """Active turns Quiet by itself after the area's quiet days without anything new."""
+    """Active turns Quiet by itself after the area's quiet days without anything new. Where the area goes by its
+    source of truth too, the days count from the next date there once that's later, so nothing due is hidden."""
     state = project.get("state", "active")
     area = store["areas"].get(project.get("area") or "")
     days = area["quiet_days"] if area else 0
+    if area and area_quiet_by(area) == "record" and (due := project_due(project, area)):
+        at = max(at, datetime.datetime.strptime(due["date"], "%Y-%m-%d").timestamp() + 86400)
     if state == "active" and days and at and time.time() - at > days * 86400:
         return "quiet"
     return state
@@ -6000,6 +6076,7 @@ def areas_view(store: dict, projects: list[dict], unkept: dict) -> dict:
         pulse = pulse_items(slug, store, limit=20)
         line = pulse[0]["title"] if pulse else None
         areas.append({"slug": slug, **{k: v for k, v in area.items() if k != "created"},
+                      "quiet_by": area_quiet_by(area), "sort": area_sort(area), "next_up": area.get("next_up") is not False,
                       "projects": len([p for p in mine if p["state"] != "archived"]),
                       # A source of truth with no bot to open it is never read, which used to say nothing.
                       "unread": bool(area.get("record")) and record_reader(area) is None,
@@ -6061,6 +6138,7 @@ def change_area(fields: dict) -> None:
             return
         current = store["areas"].get(slug) or {"name": name}
         updated = {**current, **{k: fields[k] for k in ("about", "project_is", "apps", "stages", "bots", "quiet_days",
+                                                        "quiet_by", "sort", "next_up",
                                                         "bots_add", "prepares", "record", "record_bot", "symbol", "color", "order")
                                      if k in fields}}
         if (renamed := " ".join(str(fields.get("rename") or "").split())[:40]) and subject_slug(renamed):
@@ -7522,6 +7600,9 @@ TIDINGS_HOURS = (7, 16)
 TIDINGS_REFRESH_SECONDS = 900
 TIDINGS_RUN_SECONDS = 300
 TIDINGS_RETRY_SECONDS = 10
+# How long a failed run waits for Hermes to finish restarting before its second try. An update restarts every
+# bot, which has taken two and a half minutes.
+TIDINGS_GATEWAY_SECONDS = 300
 # Raise this whenever TIDINGS_ASK or TIDINGS_SOUL changes, so a rating can be traced to the words that
 # produced its card.
 TIDINGS_PROMPT = 9
@@ -8471,7 +8552,7 @@ def run_tidings(run=subprocess.run) -> None:
     material, bots, opens = tidings_material(state)
     if not state["asks"]:
         bots = []
-    problem, cards, answer, asked = None, [], "", None
+    problem, cards, answer, asked, starting = None, [], "", None, False
     run_id = time.strftime("%Y%m%d-%H%M%S")
     if material and state["kinds"]:
         open_cards = [card for card in state["cards"] if card.get("id") not in state["closed"]]
@@ -8500,7 +8581,14 @@ def run_tidings(run=subprocess.run) -> None:
                 print(f"tidings: run exit {done.returncode}: {clipped(said[-1], 160) if said else 'no output'}", flush=True)
                 if attempt == 0:
                     time.sleep(TIDINGS_RETRY_SECONDS)
-            if done.returncode != 0:
+                    until = time.time() + TIDINGS_GATEWAY_SECONDS
+                    while (starting := gateway_starting()) and time.time() < until:
+                        time.sleep(TIDINGS_RETRY_SECONDS)
+                    if starting:
+                        break
+            if done.returncode != 0 and starting:
+                problem = "Your bots are still starting. Tidings will look again in a few minutes."
+            elif done.returncode != 0:
                 problem = "Tidings couldn't run. Check its model in Settings."
             else:
                 answer = done.stdout
@@ -8538,7 +8626,8 @@ def run_tidings(run=subprocess.run) -> None:
                 fresh.append(card)
         kept = [card for card in state["cards"] if now - float(card.get("at") or 0) < TIDINGS_DAYS * 86400]
         state["cards"] = (fresh + kept)[:TIDINGS_KEPT]
-        state["ran"], state["problem"] = now, problem
+        # A run that only met a restart isn't a look, so the loop tries again without waiting for the next hour.
+        state["ran"], state["problem"] = state["ran"] if starting else now, problem
         save_tidings(state)
     if asked:
         model = state["model"] or default_model() or {}
@@ -9123,7 +9212,8 @@ def start_tidings(pressed: bool = False) -> bool:
         state = tidings_state()
         if not state["on"] or tidings_running.is_set():
             return False
-        if pressed and state["ran"] and time.time() - float(state["ran"]) < TIDINGS_REFRESH_SECONDS:
+        # After a failure, asking again is how the owner finds out whether it's fixed.
+        if pressed and state["ran"] and not state["problem"] and time.time() - float(state["ran"]) < TIDINGS_REFRESH_SECONDS:
             return False
         tidings_running.set()
 
