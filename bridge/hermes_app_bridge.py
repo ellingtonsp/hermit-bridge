@@ -13,6 +13,7 @@ import contextlib
 import datetime
 import fcntl
 import glob
+import functools
 import hashlib
 import hmac
 import html
@@ -4679,12 +4680,24 @@ def app_title(kind: str) -> str:
 
 def bot_connectors(home: pathlib.Path) -> list[str]:
     """The connectors a bot has switched on, by name, from its config."""
+    path = home / "config.yaml"
     try:
-        servers = read_yaml(home / "config.yaml").get("mcp_servers")
+        stat = path.stat()
+    except OSError:
+        return []
+    return list(read_connectors(path, stat.st_mtime_ns, stat.st_size))
+
+
+@functools.lru_cache(maxsize=256)
+def read_connectors(path: pathlib.Path, _changed: int, _size: int) -> tuple[str, ...]:
+    """Reading every bot's config is over half a second of each Projects page, so one is read again only once
+    it changes."""
+    try:
+        servers = read_yaml(path).get("mcp_servers")
     except (OSError, yaml.YAMLError):
         servers = None
-    return [str(name) for name, value in (servers.items() if isinstance(servers, dict) else [])
-            if not (isinstance(value, dict) and value.get("enabled") is False)]
+    return tuple(str(name) for name, value in (servers.items() if isinstance(servers, dict) else [])
+                 if not (isinstance(value, dict) and value.get("enabled") is False))
 
 
 def all_connectors() -> list[dict]:
@@ -4855,11 +4868,17 @@ def projects_view() -> dict:
             "connectors": all_connectors()}
     view["suggestions"] = area_suggestions(store, unkept)
     if with_areas:
-        view |= areas_view(store, result, unkept)
+        view |= areas_view(store, result, unkept, waiting)
     return view | {"finder": finder_view()}
 
 
 def change_project(fields: dict) -> dict:
+    """Shapes one project and returns the page as it now is."""
+    shape_project(fields)
+    return projects_view()
+
+
+def shape_project(fields: dict) -> None:
     """Shapes one project, by its name: create, rename, Focus / Active / Quiet / Archived, order, merge into
     another, or forget (its cards stay, they just stop being gathered). The Hermes Projects follow."""
     if not integration_on("subjects"):
@@ -4946,7 +4965,6 @@ def change_project(fields: dict) -> dict:
     bots = {p for p, _s, _r, card, _t in subject_cards(time.time() - SUBJECT_DAYS * 86400)
             if project_slug(subject_slug(card.get("subject")), store) == slug}
     threading.Thread(target=mirror_projects, args=(mirror, sorted(bots)), daemon=True).start()
-    return projects_view()
 
 
 # Sources: where a project's truth lives outside Hermit. Links on its cards come by themselves; bots attach
@@ -6390,11 +6408,19 @@ def card_area(profile: str, row_id: str, card: dict, saved: dict, store: dict) -
     return None, saved["areas"].get(card_key(profile, row_id))
 
 
-def pulse_items(area: str, store: dict, limit: int = PULSE_ITEMS) -> list[dict]:
-    """An area's stream: its cards from the last two weeks that belong to no project, newest first."""
-    saved, state, waiting, items, same = load_card_projects(), load_inbox(), {}, [], {}
-    # Newest first across every bot: each bot's cards come newest first, but one bot after another.
-    every = sorted(recent_cards(time.time() - PULSE_DAYS * 86400), key=lambda row: -row[4])
+def pulse_cards() -> list[tuple]:
+    """The last two weeks' cards, newest first across every bot: each bot's come newest first, but one bot after
+    another."""
+    return sorted(recent_cards(time.time() - PULSE_DAYS * 86400), key=lambda row: -row[4])
+
+
+def pulse_items(area: str, store: dict, limit: int = PULSE_ITEMS, every: list[tuple] | None = None,
+                waiting: dict | None = None) -> list[dict]:
+    """An area's stream: its cards from the last two weeks that belong to no project, newest first. A page of
+    several areas reads the cards once and passes them in, with what it already knows waits."""
+    saved, state, items, same = load_card_projects(), load_inbox(), [], {}
+    every = pulse_cards() if every is None else every
+    waiting = {} if waiting is None else waiting
     for profile, session_id, row_id, card, stamp in every:
         project, where = card_area(profile, row_id, card, saved, store)
         if project or where != area:
@@ -6440,12 +6466,12 @@ def area_suggestions(store: dict, unkept: dict) -> list[dict]:
     return sorted(listed, key=lambda x: -float(x.get("at") or 0))[:SUGGESTIONS_KEPT]
 
 
-def areas_view(store: dict, projects: list[dict], unkept: dict) -> dict:
+def areas_view(store: dict, projects: list[dict], unkept: dict, waiting: dict) -> dict:
     """Each area with its projects' counts and a one-line pulse, and what waits on the owner's yes."""
-    areas = []
+    areas, every = [], pulse_cards()
     for slug, area in store["areas"].items():
         mine = [p for p in projects if p.get("area") == slug]
-        pulse = pulse_items(slug, store, limit=20)
+        pulse = pulse_items(slug, store, limit=20, every=every, waiting=waiting)
         line = pulse[0]["title"] if pulse else None
         areas.append({"slug": slug, **{k: v for k, v in area.items() if k != "created"},
                       "quiet_by": area_quiet_by(area), "sort": area_sort(area), "next_up": area.get("next_up") is not False,
@@ -6534,8 +6560,9 @@ def answer_suggestion(fields: dict) -> None:
     key = str(fields.get("suggestion") or "")
     with projects_lock:
         store = load_projects()
-    view = projects_view()
-    found = next((x for x in view.get("suggestions") or [] if x["id"] == key), None)
+    # Building the page takes seconds, so only a subject bots keep naming, which isn't stored, is looked up there.
+    found = next((x for x in store["suggestions"] if x["id"] == key and key not in store["declined"]), None) \
+        or next((x for x in projects_view().get("suggestions") or [] if x["id"] == key), None)
     if not found:
         raise VoiceError("That suggestion has already been answered.")
     with projects_lock:
@@ -6554,7 +6581,7 @@ def answer_suggestion(fields: dict) -> None:
                      "bots": [found["by"]] if found.get("by") else []})
         return
     if found["kind"] == "project" and fields.get("into"):
-        change_project({"name": found["name"], "merge_into": fields["into"]})
+        shape_project({"name": found["name"], "merge_into": fields["into"]})
         keep_found(fields["into"], found)
         return
     if found["kind"] == "project":
@@ -6564,14 +6591,14 @@ def answer_suggestion(fields: dict) -> None:
         area = fields.get("area") or found.get("area")
         if area:
             change["area"] = area
-        change_project(change)
+        shape_project(change)
         keep_found(name, found)
     elif found["kind"] == "merge":
-        change_project({"name": found["name"], "merge_into": fields.get("into") or found["into"]})
+        shape_project({"name": found["name"], "merge_into": fields.get("into") or found["into"]})
     elif found["kind"] == "archive":
-        change_project({"name": found["name"], "state": "archived"})
+        shape_project({"name": found["name"], "state": "archived"})
     elif found["kind"] == "move":
-        change_project({"name": found["name"], "area": found["area"]})
+        shape_project({"name": found["name"], "area": found["area"]})
 
 
 def session_waiting(cache: dict, profile: str, session_id: str, state: dict) -> set[str]:
