@@ -21,6 +21,7 @@ import http.client
 import io
 import ipaddress
 import json
+import math
 import os
 import pathlib
 import queue
@@ -4575,6 +4576,13 @@ def project_entries(names: set[str]) -> list[dict]:
     return entries
 
 
+def shown_brief(project: dict) -> dict | None:
+    """The brief for the page: a dashboard the owner has since turned off or swapped waits for the next one."""
+    brief, choice = project.get("brief"), project.get("dashboard")
+    board = (brief or {}).get("dashboard")
+    return {**brief, "dashboard": None} if board and choice and board["kind"] != choice else brief
+
+
 def subject_view(name: str) -> dict:
     """Everything about one project: the cards that name it in any bot's chats, newest first, with whether
     each still waits on the owner, its Kanban tasks, and the Tidings cards about it."""
@@ -4629,7 +4637,8 @@ def subject_view(name: str) -> dict:
             "update": update_view(slug) if project else None,
             "due": project_due(project, store["areas"].get(project.get("area") or "")),
             "own_due": not (store["areas"].get(project.get("area") or "") or {}).get("record"),
-            "brief": project.get("brief") if briefed else None}
+            "dashboard_choice": project.get("dashboard") or "auto",
+            "brief": shown_brief(project) if briefed else None}
 
 
 # Projects: the subjects the owner shapes. Hermit keeps one list across every bot, with Focus, Quiet and
@@ -4927,6 +4936,12 @@ def shape_project(fields: dict) -> None:
                 project["due"] = {"date": day}
             else:
                 project.pop("due", None)
+        if "dashboard" in fields:
+            # A kind the owner wants, "none" to leave it off, anything else to let Hermit choose.
+            if fields["dashboard"] in (*DASHBOARD_KINDS, "none"):
+                project["dashboard"] = fields["dashboard"]
+            else:
+                project.pop("dashboard", None)
         if "type" in fields:
             chosen = str(fields.get("type") or "").strip()[:40]
             if chosen and chosen not in store["types"]:
@@ -5276,6 +5291,253 @@ prefer. Ask one thing each, in under 15 words. Never ask what's already answered
 matter. None at all is the best answer when you know enough."""
 
 
+# ---- Dashboards: the part of a project's page that fits what the project is, at a glance: parts to tick off, a
+# number moving toward a goal, a trip in order, or a few figures. The model proposes one from the brief's evidence,
+# and nothing in it is shown unless its numbers are in what it cites. The owner can choose another kind, or none.
+
+DASHBOARD_KINDS = ("checklist", "trend", "itinerary", "figures")
+DASHBOARD_PARTS = 10
+DASHBOARD_POINTS = 60
+LOGGED_KEPT = 200
+LEG_KINDS = ("flight", "train", "drive", "stay", "event")
+LEG_STATES = ("booked", "held", "open")
+BRIEF_DASHBOARD = """
+
+Also add "dashboard": what the owner would want at a glance for this kind of project, or null when the evidence
+doesn't hold enough for a useful one. An empty or thin dashboard is worse than none. One of:
+ {"kind": "checklist", "parts": [{"text": "2 to 5 words", "state": "done", "open" or "you", "note": "a few words, such
+   as Draft, by Jan 8, or leave out", "evidence": ["m2"]}]} for work made of known pieces, such as an application, a
+   filing or a launch: 2 to 10 parts, "you" when the owner has to act before it can move. Parts are the pieces the
+   finished thing is made of, not the actions again.
+ {"kind": "trend", "label": "what's measured", "unit": "kg", "goal": number or null, "points": [{"date": "YYYY-MM-DD",
+   "value": number, "evidence": ["o3"]}], "week": {"label": "sessions", "target": number or null, "done":
+   ["YYYY-MM-DD"], "planned": ["YYYY-MM-DD"], "evidence": ["c4"]} or null} for one number moving over time, with at
+   least two dated values. "week" only for a routine done some times a week.
+ {"kind": "itinerary", "legs": [{"when": "YYYY-MM-DD", "until": "YYYY-MM-DD" or null, "type": "flight", "train", "drive",
+   "stay" or "event", "text": "2 to 5 words", "note": "a few words, or leave out", "state": "booked", "held" or "open",
+   "evidence": ["m1"]}]} for a trip or an event: its legs in order, with a stay or a leg that's needed and has nothing
+   yet as "open".
+ {"kind": "figures", "figures": [{"label": "1 to 3 words", "value": "$48,000", "evidence": ["m4"]}]} for a deal or
+   anything a few numbers sum up: 2 to 4, the one that matters most first.
+A checklist or an itinerary may also have "budget": {"label": "booked", "unit": "$", "amounts": [each amount spent or
+booked, as numbers], "of": the whole budget, "evidence": ["m1", "o2"]} when both sides are known.
+Every number and date must be in the evidence it cites: anything else is thrown away. Never work one out yourself.
+Everything in the dashboard cites its evidence. "p" entries are what the dashboard showed last time: keep the same
+words for the same part or leg, change its state when something newer says so, and cite the newer evidence with it. When
+there's a record, the page already shows its fields: a dashboard is only for what the record doesn't hold. "the owner
+chose" is the kind they want: use that one, or null. A part the owner said is done stays, as done."""
+NUMBER_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), range(1, 13)))
+# When something was read or said, which is no figure of its own.
+WHEN_KEYS = ("id", "when", "found", "read")
+
+
+def numbers_in(text) -> set[float]:
+    """Every number written in some text: 3,000, $3k, 2027-04-10 as its parts, and small ones in words."""
+    text, found = str(text).lower(), set()
+    for whole, thousand in re.findall(r"(\d[\d,]*(?:\.\d+)?)(k\b)?", text):
+        # A comma between figures that aren't thousands is a list: "2,3".
+        for part in [whole.replace(",", "")] if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?|[\d.]+", whole) else whole.split(","):
+            if part:
+                found.add(float(part) * (1000 if thousand else 1))
+    return found | {float(NUMBER_WORDS[w]) for w in re.findall(r"[a-z]+", text) if w in NUMBER_WORDS}
+
+
+def a_number(value) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value) > 1e12:
+        return None
+    return int(value) if float(value).is_integer() else round(float(value), 2)
+
+
+def dashboard_before(project: dict) -> tuple[list[dict], dict]:
+    """Last time's parts or legs, as evidence: what showed they were so may be too old to be read again."""
+    old = (project.get("brief") or {}).get("dashboard") or {}
+    shown, points = [], {}
+    for index, item in enumerate(old.get("parts") or old.get("legs") or [], 1):
+        shown.append({"id": f"p{index}", "the dashboard had": {k: v for k, v in item.items() if k != "evidence"}})
+        points[f"p{index}"] = item.get("evidence") or []
+    if old.get("kind") == "trend":
+        shown.append({"id": "p1", "the dashboard had": {k: old.get(k) for k in ("label", "unit", "goal", "week")}})
+        points["p1"] = [e for p in old.get("points") or [] for e in p.get("evidence") or []][-1:]
+    return shown, points
+
+
+def logged_evidence(project: dict) -> tuple[list[dict], dict]:
+    """Numbers the owner put in on the page."""
+    shown, points = [], {}
+    for index, entry in enumerate((project.get("logged") or [])[-12:], 1):
+        shown.append({"id": f"g{index}", "the owner logged": entry["label"], "value": entry["value"], "date": entry["date"]})
+        points[f"g{index}"] = logged_point(entry)["evidence"][0]
+    return shown, points
+
+
+def logged_point(entry: dict) -> dict:
+    return {"date": entry["date"], "value": entry["value"],
+            "evidence": [{"kind": "you", "title": "You logged it", "at": float(entry["at"])}]}
+
+
+def with_logged(trend: dict, project: dict, before: list[dict] = ()) -> dict:
+    """A trend with the points it had and what the owner logged, one a day: theirs over what was read."""
+    days = {p["date"]: p for p in [*before, *trend["points"]]}
+    days |= {e["date"]: logged_point(e) for e in project.get("logged") or []
+             if subject_slug(e["label"]) == subject_slug(trend["label"])}
+    return trend | {"points": [days[d] for d in sorted(days)][-DASHBOARD_POINTS:]}
+
+
+def clean_dashboard(raw, shown: list[dict], points: dict, project: dict) -> dict | None:
+    """The dashboard as it's kept: only what cites its evidence, with only numbers that evidence holds."""
+    choice, old = project.get("dashboard"), (project.get("brief") or {}).get("dashboard") or {}
+    if choice == "none":
+        return None
+    by_id = {e["id"]: e for e in shown}
+    wrong = {subject_slug(s["text"]) for s in project.get("said") or [] if s.get("how") == "wrong"}
+
+    def cited(item) -> tuple[list[dict], set[float], set[float]]:
+        """What an item rests on, the numbers it may show, and the ones its dates may use."""
+        ids = [e for e in (item.get("evidence") if isinstance(item.get("evidence"), list) else [])
+               if isinstance(e, str) and e in points and e in by_id]
+        found = []
+        for e in ids:
+            found += [p for p in (points[e] if isinstance(points[e], list) else [points[e]]) if p not in found]
+        words = " ".join(json.dumps(v, ensure_ascii=False) for e in ids for k, v in by_id[e].items() if k not in WHEN_KEYS)
+        dates = " ".join(json.dumps(v, ensure_ascii=False) for e in ids for k, v in by_id[e].items() if k != "id")
+        return found[:3], numbers_in(words), numbers_in(dates)
+
+    def words(value, have: set[float], most: int) -> str:
+        text = " ".join(str(value or "").split())
+        return text if text and len(text) <= most and numbers_in(text) <= have else ""
+
+    def day(value, have: set[float]) -> str | None:
+        date = record_date(value)
+        return date if date and float(date[8:]) in have else None
+
+    def budget(value) -> dict | None:
+        if not isinstance(value, dict):
+            return None
+        evidence, have, _ = cited(value)
+        amounts = [a_number(a) for a in value.get("amounts") or []] if isinstance(value.get("amounts"), list) else []
+        whole = a_number(value.get("of"))
+        if not evidence or not amounts or not whole or whole <= 0 or any(a is None or a < 0 or a not in have for a in [*amounts, whole]):
+            return None
+        return {"label": words(value.get("label"), set(), 24) or "spent", "unit": str(value.get("unit") or "")[:4],
+                "amount": a_number(float(sum(amounts))), "of": whole, "evidence": evidence}
+
+    def kept_trend() -> dict | None:
+        # A number the owner keeps up themselves stays, whatever the model thinks of it.
+        mine = old.get("kind") == "trend" and choice in (None, "trend") and any(
+            subject_slug(e["label"]) == subject_slug(old["label"]) for e in project.get("logged") or [])
+        return with_logged(old, project) if mine else None
+
+    kind = raw.get("kind") if isinstance(raw, dict) else None
+    if kind not in DASHBOARD_KINDS or (choice and kind != choice):
+        return kept_trend()
+    items = lambda name: [x for x in raw.get(name) if isinstance(x, dict)] if isinstance(raw.get(name), list) else []
+    result: dict = {"kind": kind}
+    if kind == "checklist":
+        # What the owner said about a part outranks the model, whichever way.
+        said = {subject_slug(s["text"]): s["how"] for s in project.get("said") or [] if s.get("how") in ("done", "open")}
+        parts = {}
+        for item in items("parts"):
+            evidence, have, dates = cited(item)
+            text = words(item.get("text"), have | dates, 60)
+            slug = subject_slug(text)
+            if not evidence or not slug or slug in wrong or slug in parts:
+                continue
+            state = said.get(slug) or (item.get("state") if item.get("state") in ("done", "open", "you") else "open")
+            parts[slug] = {"text": text, "state": state, "evidence": evidence,
+                           **({"note": note} if (note := words(item.get("note"), have | dates, 40)) else {})}
+        result["parts"] = list(parts.values())[:DASHBOARD_PARTS]
+        enough = len(parts) >= 2
+    elif kind == "itinerary":
+        legs = []
+        for item in items("legs"):
+            evidence, have, dates = cited(item)
+            when, text = day(item.get("when"), have | dates), words(item.get("text"), have | dates, 60)
+            if not evidence or not when or not text or subject_slug(text) in wrong:
+                continue
+            until = day(item.get("until"), have | dates)
+            legs.append({"when": when, **({"until": until} if until and until > when else {}), "text": text,
+                         "type": item.get("type") if item.get("type") in LEG_KINDS else "event",
+                         "state": item.get("state") if item.get("state") in LEG_STATES else "open", "evidence": evidence,
+                         **({"note": note} if (note := words(item.get("note"), have | dates, 60)) else {})})
+        result["legs"] = sorted(legs, key=lambda leg: leg["when"])[:DASHBOARD_PARTS]
+        enough = len(legs) >= 2
+    elif kind == "figures":
+        figures = []
+        for item in items("figures"):
+            evidence, have, dates = cited(item)
+            value, label = words(item.get("value"), have | dates, 24), words(item.get("label"), have | dates, 32)
+            if evidence and value and label and subject_slug(label) not in wrong:
+                figures.append({"label": label, "value": value, "evidence": evidence})
+        result["figures"] = figures[:4]
+        enough = len(figures) >= 2
+    else:
+        label = words(raw.get("label"), set(), 40)
+        found = []
+        for item in items("points"):
+            evidence, have, dates = cited(item)
+            value, when = a_number(item.get("value")), day(item.get("date"), have | dates)
+            if evidence and value is not None and abs(value) in have and when and when <= datetime.date.today().isoformat():
+                found.append({"date": when, "value": value, "evidence": evidence})
+        if not label:
+            return kept_trend()
+        same = old.get("kind") == "trend" and subject_slug(old.get("label")) == subject_slug(label)
+        if not same and (kept := kept_trend()):
+            return kept
+        # A goal is anywhere in the evidence or it isn't one: it has no citation of its own.
+        everything = numbers_in(json.dumps([{k: v for k, v in e.items() if k not in WHEN_KEYS} for e in shown], ensure_ascii=False))
+        goal = a_number(raw.get("goal"))
+        result |= {"label": label, "unit": str(raw.get("unit") or "")[:8],
+                   "goal": goal if goal is not None and abs(goal) in everything else None, "points": found}
+        result = with_logged(result, project, old.get("points") or [] if same else [])
+        week = raw.get("week")
+        if isinstance(week, dict):
+            evidence, have, dates = cited(week)
+            days = lambda name: sorted({d for x in week.get(name) or [] if (d := day(x, have | dates))}) \
+                if isinstance(week.get(name), list) else []
+            done = [d for d in days("done") if d <= datetime.date.today().isoformat()]
+            target = a_number(week.get("target"))
+            if evidence and (done or days("planned")):
+                result["week"] = {"label": words(week.get("label"), set(), 24) or "times", "done": done,
+                                  "planned": [d for d in days("planned") if d not in done], "evidence": evidence,
+                                  "target": target if target in have and 0 < target <= 21 else None}
+        enough = len(result["points"]) >= 2
+    if kind in ("checklist", "itinerary") and (spent := budget(raw.get("budget"))):
+        result["budget"] = spent
+    return result if enough else None
+
+
+def log_number(fields: dict) -> None:
+    """The owner puts today's number on a project's trend, or takes back the last one they put in."""
+    log = fields.get("log") if isinstance(fields.get("log"), dict) else {}
+    with projects_lock:
+        store = load_projects()
+        project = store["projects"].get(project_slug(subject_slug(fields.get("name")), store))
+        trend = ((project or {}).get("brief") or {}).get("dashboard") or {}
+        if not project or trend.get("kind") != "trend":
+            raise VoiceError("That project has no trend to add to.")
+        logged, label = project.get("logged") or [], trend["label"]
+        mine = [e for e in logged if subject_slug(e["label"]) == subject_slug(label)]
+        if log.get("undo") is True:
+            if not mine:
+                raise VoiceError("There's nothing of yours to take back.")
+            last = max(mine, key=lambda e: e["at"])
+            logged = [e for e in logged if e is not last]
+            trend["points"] = [p for p in trend["points"] if p["date"] != last["date"]]
+        else:
+            value = a_number(log.get("value"))
+            date = record_date(log.get("date")) or datetime.date.today().isoformat()
+            if value is None:
+                raise VoiceError("Write a number.")
+            if date > (datetime.date.today() + datetime.timedelta(days=1)).isoformat():
+                raise VoiceError("That day hasn't come yet.")
+            logged = [e for e in logged if not (e in mine and e["date"] == date)] + [
+                {"label": label, "value": value, "date": date, "at": time.time()}]
+        project["logged"] = logged[-LOGGED_KEPT:]
+        project["brief"]["dashboard"] = with_logged(trend, project)
+        write_json(PROJECTS, store)
+
+
+
 def thread_read(account: str, thread: str, cache: dict) -> dict:
     """A thread as the brief needs it: everyone on it, and its newest message's sender, time and whether the
     owner sent it. A search only says who started a thread, which once read as "Tina replied" when the newest
@@ -5445,9 +5707,15 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
     shown, points = brief_evidence(cards, mail, record, area.get("record"), connector_notes(project))
     own, own_points = own_evidence(project)
     shown, points = own + shown, points | own_points
+    logged, logged_points = logged_evidence(project)
+    shown, points = shown + logged, points | logged_points
     if not shown:
         return  # nothing to say yet, and a model asked anyway would make something up
-    messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS + (BRIEF_QUESTIONS if project.get("built") else "")},
+    choice = project.get("dashboard")
+    # What the dashboard had is only for the next one: a fact in the brief still rests on what's read now.
+    before, before_points = dashboard_before(project) if choice != "none" else ([], {})
+    messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS + (BRIEF_QUESTIONS if project.get("built") else "")
+                 + (BRIEF_DASHBOARD if choice != "none" else "")},
                 {"role": "user", "content": json.dumps({
                     "project": project.get("name") or slug, "today": datetime.date.today().strftime("%A %B %-d, %Y"),
                     "area": area.get("name"), "stages": area.get("stages"),
@@ -5455,8 +5723,9 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
                     **({"due": project["due"]["date"]} if project.get("due") else {}),
                     **({} if area.get("record") else {"stage": project.get("stage")}),
                     **({"the owner said": said} if (said := owner_said(project)) else {}),
-                    "evidence": shown}, ensure_ascii=False)}]
-    response = front_request(model, messages, None, max_tokens=1500, post=post, temperature=0, seconds=BACKFILL_SECONDS)
+                    **({"the owner chose": choice} if choice in DASHBOARD_KINDS else {}),
+                    "evidence": shown + before}, ensure_ascii=False)}]
+    response = front_request(model, messages, None, max_tokens=3500, post=post, temperature=0, seconds=BACKFILL_SECONDS)
     text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
     text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
     answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
@@ -5495,6 +5764,10 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
              "questions": open_questions(answer.get("questions"), project) if project.get("built") else [],
              "notes_at": notes_at(project), "people": people, "mail": len(mail)}
     try:
+        brief["dashboard"] = clean_dashboard(answer.get("dashboard"), shown + before, points | before_points, project)
+    except Exception as error:  # a page without one still says where it stands
+        print(f"projects: no dashboard for {slug}: {type(error).__name__}", flush=True)
+    try:
         prepare_actions(slug, brief, cards)
     except Exception as error:
         print(f"projects: nothing prepared for {slug}: {type(error).__name__}", flush=True)
@@ -5504,6 +5777,8 @@ def write_brief(slug: str, cards: list[dict], post=None) -> None:
             now = store["projects"][slug]
             # Answered while this was being written.
             brief["questions"] = open_questions(brief["questions"], now)
+            if (brief.get("dashboard") or {}).get("kind") == "trend":
+                brief["dashboard"] = with_logged(brief["dashboard"], now)
             now["brief"] = brief
             if brief["line"]:
                 store["projects"][slug]["summary"] = {"text": brief["line"], "at": time.time(),
@@ -6006,7 +6281,8 @@ def nudge(fields: dict, post=profile_api) -> dict:
 def brief_key(cards: list[dict], project: dict | None = None) -> str:
     """What a brief was written from: its cards, which of them were settled or waiting, and what the owner said."""
     parts = sorted(f"{c['profile']}:{c['message']}:{bool(c.get('waiting'))}:{bool(c.get('settled'))}" for c in cards)
-    parts += [str(x.get("at")) for name in ("said", "facts") for x in (project or {}).get(name) or []]
+    parts += [str(x.get("at")) for name in ("said", "facts", "logged") for x in (project or {}).get(name) or []]
+    parts += [f"dashboard:{project['dashboard']}"] if (project or {}).get("dashboard") else []
     parts += [t["text"] for t in (project or {}).get("talk") or [] if t.get("text")]
     return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
 
@@ -6045,7 +6321,7 @@ def start_brief(slug: str, cards: list[dict], post=None) -> bool:
     return True
 
 
-OWNER_SAYS = {"wrong": "wrong", "done": "done", "behind": "not this", "skip": "this doesn't matter"}
+OWNER_SAYS = {"wrong": "wrong", "done": "done", "behind": "not this", "skip": "this doesn't matter", "open": "not done yet"}
 OWNER_SAID_DAYS = 60
 
 
@@ -6096,12 +6372,19 @@ def wrong_item(fields: dict) -> None:
         for part in ("information", "actions"):
             brief[part] = [item for item in brief.get(part) or [] if item.get("text") != text]
         brief["behind"] = [item for item in brief.get("behind") or [] if f"{item['field']}: {item['now']}" != text]
+        board = brief.get("dashboard") or {}
+        for part in ("parts", "legs", "figures"):
+            if part in board and how == "wrong":
+                board[part] = [item for item in board[part] if text not in (item.get("text"), item.get("label"))]
+        for item in board.get("parts") or []:
+            if item["text"] == text and how in ("done", "open"):
+                item["state"] = how
         brief["questions"] = [q for q in brief.get("questions") or [] if q != text]
         brief["key"] = ""
         project["said"] = ([s for s in project.get("said") or [] if s.get("text") != text]
                            + [{"text": text, "how": how, "at": time.time()}])[-20:]
         write_json(PROJECTS, store)
-    if how not in ("done", "skip"):
+    if how not in ("done", "skip", "open"):
         with open(STATE / "brief-wrong.jsonl", "a") as log:
             log.write(json.dumps({"at": time.time(), "project": slug, "text": text, "how": how,
                                   "note": str(fields.get("note") or "")[:300]}) + "\n")
@@ -13459,6 +13742,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.guarded(lambda: new_project(fields["new_project"]))
             if fields.get("question"):
                 return self.guarded(lambda: (answer_question(fields), subject_view(str(fields.get("name") or "")))[1])
+            if isinstance(fields.get("log"), dict):
+                return self.guarded(lambda: (log_number(fields), subject_view(str(fields.get("name") or "")))[1])
             if fields.get("update"):
                 return self.guarded(lambda: (refresh_project(str(fields.get("name") or "")),
                                              subject_view(str(fields.get("name") or "")))[1])
