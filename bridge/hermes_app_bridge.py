@@ -5271,7 +5271,12 @@ Write JSON only:
    "the call went ahead". A past event belongs only when it's the reason things stand as they do, and then in
    a few words.
  "actions": up to 5 things still open, each with "who": "you" (the owner), "them" (the other side) or "bot".
-   Unanswered mail to the owner is an action: "Reply to Pam's Dec 2 note about the call".}
+   Unanswered mail to the owner is an action: "Reply to Pam's Dec 2 note about the call". Each also has "due":
+   the day it should be done, as "YYYY-MM-DD", only when the evidence it cites gives a day for that very thing,
+   such as "check back Jan 4", a meeting's day, or the record's next date when the action is the record's next
+   step. A day that has passed counts. When the evidence only gives a month for it, such as "in January" or "in the
+   new year", it's that month, as "YYYY-MM"; "after the end of December" is January. Otherwise null: never the day something was sent or said, never another
+   action's day, and never a guess from words like "soon".}
 
 A card's claim is what a bot believed that day. When it's more than five days old and nothing newer backs it,
 leave it out rather than state it as true now.
@@ -5769,9 +5774,12 @@ PASSING = re.compile(r"\b(today|tonight|tomorrow|yesterday|(this|next|last) (wee
 BRIEF_KEEPS = 3 * 86400
 
 
+BRIEF_ASKS = 2  # raised when briefs are asked for something new, so ones kept as they are get written again
+
+
 def brief_basis(shown: list[dict], points: dict, project: dict, area: dict) -> str:
     """What a brief rests on, without when each thing was read: the same again means nothing new to say."""
-    held = [[{k: v for k, v in e.items() if k not in WHEN_KEYS} for e in shown],
+    held = [BRIEF_ASKS, [{k: v for k, v in e.items() if k not in WHEN_KEYS} for e in shown],
             sorted(p["at"] for p in points.values() if p["kind"] in ("card", "mail")),
             [s.get("at") for s in project.get("said") or []],
             [project.get(k) for k in ("name", "outcome", "due", "stage", "dashboard")], area.get("name"), area.get("stages")]
@@ -5822,6 +5830,11 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
                 now["brief"] |= {"at": time.time(), "key": brief_key(cards, project), "record_at": (record or {}).get("at"),
                                  "notes_at": notes_at(project)}
                 write_json(PROJECTS, store)
+        # Nothing new, but an item may have come due since it was written.
+        try:
+            prepare_actions(slug, project.get("brief") or {}, cards)
+        except Exception as error:
+            print(f"projects: nothing prepared for {slug}: {type(error).__name__}", flush=True)
         return
     choice = project.get("dashboard")
     # What the dashboard had is only for the next one: a fact in the brief still rests on what's read now.
@@ -5841,6 +5854,8 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
     text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
     text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
     answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
+
+    said = {e["id"]: json.dumps({k: v for k, v in e.items() if k not in WHEN_KEYS}, ensure_ascii=False) for e in shown}
 
     def items(name: str, keep_who: bool) -> list[dict]:
         kept = []
@@ -5867,6 +5882,8 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
             entry = {"text": words, "evidence": cited[:3]}
             if keep_who:
                 entry["who"] = item.get("who") if item.get("who") in ("you", "them", "bot") else "you"
+                if (day := due_said(item.get("due"), [said[e] for e in item["evidence"] if isinstance(e, str) and e in said])):
+                    entry["due"] = day
             kept.append(entry)
         return kept[:BRIEF_ITEMS]
 
@@ -6182,8 +6199,8 @@ def answer_draft(fields: dict) -> None:
 
 # ---- Prepared work: in an area that prepares, what's open on the owner's side is made ready to approve by the
 # project's bot, in its main chat, without sending or changing anything: a mail draft with Send, a CRM change
-# with Approve, an invite, a question. Each open item is prepared once; one already waiting as a card isn't.
-# Nothing at night, and a few a day per area at most.
+# with Approve, an invite, a question. Each open item is prepared once; one already waiting as a card isn't, and one
+# with a day to it waits for that day. Nothing at night, and a few a day per area at most.
 
 PREPARE_HOURS = (7, 21)
 PREPARE_PER_DAY = 10
@@ -6204,8 +6221,74 @@ def prepare_key(slug: str, item: dict) -> str:
     return hashlib.sha256("|".join([slug, *refs, *([f"field:{item['field']}"] if item.get("field") else [])]).encode()).hexdigest()[:16]
 
 
+MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?"
+         r"|nov(?:ember)?|dec(?:ember)?)\.?")
+WRITTEN_DATES = (re.compile(r"\b(?P<y>\d{4})-(?P<m>\d{2})-(?P<d>\d{2})(?!\d)"),
+                 re.compile(r"(?<![\d/])(?P<m>\d{1,2})/(?P<d>\d{1,2})(?:/(?P<y>\d{4}|\d{2}))?(?![\d/])"),
+                 re.compile(rf"\b(?P<m>{MONTH})\s+(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y>\d{{4}})\b)?", re.I),
+                 re.compile(rf"\b(?P<d>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m>{MONTH})\b(?:,?\s+(?P<y>\d{{4}})\b)?", re.I))
+MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+
+def dates_in(text: str, today: datetime.date | None = None) -> set[str]:
+    """Every day some text names, as YYYY-MM-DD. One without a year is the nearest such day to now."""
+    today, found = today or datetime.date.today(), set()
+    for pattern in WRITTEN_DATES:
+        for match in pattern.finditer(text):
+            month = match["m"]
+            month = int(month) if month.isdigit() else MONTHS.index(month[:3].lower()) + 1
+            year = int(match["y"]) if match["y"] else None
+            days = []
+            for y in ([year + 2000 if year < 100 else year] if year is not None else
+                      [today.year - 1, today.year, today.year + 1]):
+                try:
+                    days.append(datetime.date(y, month, int(match["d"])))
+                except ValueError:
+                    continue
+            if days:
+                found.add(min(days, key=lambda d: abs((d - today).days)).isoformat())
+    return found
+
+
+def due_said(value, texts: list[str], today: datetime.date | None = None) -> str | None:
+    """The day a brief gave an item, if its evidence gives it: any other is a guess, and would hold the item back for
+    no reason. A month alone is its first day."""
+    today, value = today or datetime.date.today(), str(value or "").strip()
+    if (day := record_date(value)):
+        return day if any(day in dates_in(text, today) for text in texts) else None
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value):
+        return None
+    year, month = int(value[:4]), int(value[5:])
+    nearest = min((datetime.date(y, month, 1) for y in (today.year - 1, today.year, today.year + 1)),
+                  key=lambda d: abs((d - today).days)).year
+    for text in texts:
+        for match in re.finditer(rf"\b({MONTH})(?:\s+(\d{{4}}))?\b", text, re.I):
+            if MONTHS.index(match[1][:3].lower()) + 1 == month and year == int(match[2] or nearest):
+                return f"{value}-01"
+        # "After the end of December" means January.
+        for match in re.finditer(rf"\bafter (?:the )?end of ({MONTH})(?!\w)", text, re.I):
+            if (MONTHS.index(match[1][:3].lower()) + 1) % 12 + 1 == month and year == nearest:
+                return f"{value}-01"
+        if month == 1 and year == nearest and re.search(r"\bnew year\b", text, re.I):
+            return f"{value}-01"
+    return None
+
+
+def item_due(item: dict, project: dict, area: dict | None) -> str | None:
+    """The day an open item is for. Its own first. The row's next date only stands in for an item that rests on the
+    row, with at most the bots' own cards about it, and names no day itself: the row's date can be for another step."""
+    if item.get("due"):
+        return record_date(item["due"])
+    evidence = item.get("evidence") or []
+    kinds = {e.get("kind") for e in evidence}
+    if "record" not in kinds or kinds - {"record", "card"} or dates_in(str(item.get("text") or "")):
+        return None
+    return (project_due(project, area) or {}).get("date")
+
+
 def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api, now: float | None = None) -> int:
-    """Asks the project's bot to prepare its owner's open items. Returns how many were asked for."""
+    """Asks the project's bot to prepare its owner's open items, each from the day it's due. Returns how many were
+    asked for."""
     now = now or time.time()
     store = load_projects()
     project = store["projects"].get(slug) or {}
@@ -6216,6 +6299,7 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
         return 0  # the next brief after the night picks them up
     waiting = {e["message"] for e in cards if e.get("waiting")}
     done = project.get("prepared") or {}
+    day = datetime.date.fromtimestamp(now).isoformat()
     today = sum(1 for p in store["projects"].values() if p.get("area") == project.get("area")
                 for at in (p.get("prepared") or {}).values() if now - float(at) < 86400)
     wanted = []
@@ -6223,7 +6307,14 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
     behind = [{"text": f"Update {area.get('record') or 'the record'}: {b['field']} from \"{b['record']}\" to \"{b['now']}\"",
                "who": "you", "field": b["field"], "evidence": b["evidence"]} for b in brief.get("behind") or []]
     for item in behind + (brief.get("actions") or []):
-        if item.get("who") != "you" or prepare_key(slug, item) in done:
+        if item.get("who") != "you":
+            continue
+        due = item_due(item, project, area)  # never for a change to the record: that rests on what's newer than it
+        if due and due > day:
+            continue
+        # Prepared ahead of its day, or before that day was moved later, doesn't count once the day comes.
+        at = done.get(prepare_key(slug, item))
+        if at is not None and not (due and datetime.date.fromtimestamp(float(at)).isoformat() < due):
             continue
         # Already a card waiting on the owner: it's ready to approve as it is.
         if any(e.get("kind") == "card" and e.get("message") in waiting for e in item.get("evidence") or []):
@@ -6730,8 +6821,17 @@ def pages_by_day(now: float) -> bool:
         and PREPARE_HOURS[0] <= datetime.datetime.fromtimestamp(now).hour < PREPARE_HOURS[1]
 
 
+def came_due(project: dict, area: dict, now: float) -> bool:
+    """Whether something of the owner's has come due since the page was last read, where bots prepare work."""
+    brief, day = project.get("brief") or {}, datetime.date.fromtimestamp(now).isoformat()
+    read = datetime.date.fromtimestamp(float(brief.get("at") or 0)).isoformat()
+    return bool(area.get("prepares")) and any(
+        read < due <= day for a in brief.get("actions") or [] if a.get("who") == "you" and (due := item_due(a, project, area)))
+
+
 def pages_due(now: float) -> list[tuple[str, list[dict]]]:
-    """The projects to read again, with their cards: Focus first, then what's due soonest."""
+    """The projects to read again, with their cards: Focus first, then what's due soonest. One that went quiet by
+    itself is read when something in it comes due."""
     store = load_projects()
     morning = datetime.datetime.fromtimestamp(now).replace(hour=PREPARE_HOURS[0], minute=0, second=0, microsecond=0).timestamp()
     rows, waiting, due = list(subject_cards(now - SUBJECT_DAYS * 86400)), {}, []
@@ -6742,9 +6842,10 @@ def pages_due(now: float) -> list[tuple[str, list[dict]]]:
         entries = project_entries(project_names(slug, store), rows, waiting)
         newest = max((e["at"] for e in entries), default=float(project.get("created") or 0))
         state = effective_state(project, newest, store)
-        if state not in ("focus", "active") or not (entries or project.get("built")):
-            continue
         area, done = store["areas"].get(project.get("area") or "") or {}, project.get("brief") or {}
+        woken = state == "quiet" and project.get("state", "active") == "active" and came_due(project, area, now)
+        if not (state in ("focus", "active") or woken) or not (entries or project.get("built")):
+            continue
         at = float(done.get("at") or 0)
         moved = done.get("key") != brief_key(entries, project) or done.get("notes_at") != notes_at(project) \
             or done.get("record_at") != (project_record(project, area) or {}).get("at")
