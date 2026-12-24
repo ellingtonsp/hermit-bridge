@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import socket
 import time
 from urllib.parse import urlsplit
@@ -105,7 +105,8 @@ CARD_GUIDE = (
     "something or which of several, don't only advise in prose: show a Question card with the two to four "
     "real options, the one you'd pick first, and say in its body which you recommend and why in a sentence. "
     "The user can always type their own answer, so never add an 'Other' option. A short conversational answer "
-    "stays a plain reply: never wrap a sentence or two in a card."
+    "stays a plain reply: never wrap a sentence or two in a card. When a card is for a later day, such as a "
+    "follow-up agreed for next month, set due to that day, and it waits until that morning."
 )
 
 # A routine's output is handed to the bot with no word from the app, so it got none of the above and came back
@@ -281,6 +282,11 @@ SCHEMA = {
                 "Checkout outage. Use the same words every time the same thing comes up, in any chat and from any "
                 "bot, so the owner can see everything about it in one place. Leave it out for a one-off.")},
             "data": {"type": "object", "description": "The values a kind's {{bindings}} read."},
+            "due": {"type": "string", "description": (
+                "The day the user should deal with this, as YYYY-MM-DD, when that's later than today, such as a "
+                "follow-up agreed for January 4. The card waits out of sight under Upcoming until that morning, "
+                "then asks. Only the day this card itself is for: not a meeting it proposes, or any other date in "
+                "it. Leave it out for anything to answer now.")},
             "info": {"type": "boolean", "description": (
                 "True for a card that tells rather than asks: a status, numbers, a list, what you did. Its "
                 "buttons are offers, so it doesn't wait on the user. Leave it out for a draft, an approval or "
@@ -537,6 +543,17 @@ def build_card(args):
             and ("mail" in card or any(f["label"].lower() == "to" for f in fields))
         if not asks and not draft and "browser" not in card and "message" not in card:
             card["info"] = True
+    if (due := _text(args.get("due"))):
+        try:
+            day = date.fromisoformat(due)
+        except ValueError:
+            day = None
+        if day is None or day.isoformat() != due:
+            raise ValueError("due has to be a day as YYYY-MM-DD, such as 2027-01-04")
+        if day > date.today() + timedelta(days=366):
+            raise ValueError("due is more than a year away: check the year")
+        if "info" not in card:  # one that only tells waits on no one, so it has no day to wait for
+            card["due"] = due
     return card
 
 
@@ -1127,7 +1144,8 @@ def handle_decision(args, session_id=None, **_kwargs):
         if action == "list":
             records = store.list(session_id, None if args.get("state") == "all" else "open")
             return json.dumps({"decisions": [{k: r[k] for k in ("id", "token", "state", "reason", "replacement")}
-                                             | {"title": r["card"].get("title")} for r in records]})
+                                             | {"title": r["card"].get("title")}
+                                             | ({"waits_until": r["due"]} if r.get("held") else {}) for r in records]})
         token = str(args.get("token") or "")
         if action == "get":
             return json.dumps(store.get(session_id, token))
@@ -1156,11 +1174,13 @@ def decision_context(session_id):
     records = [r for r in store.list(session_id) if r["state"] in ("open", "working", "uncertain")]
     if not records:
         return ""
-    short = [{"token": r["token"], "state": r["state"], "title": str(r["card"].get("title", ""))[:100]} for r in records[:12]]
+    short = [{"token": r["token"], "state": r["state"], "title": str(r["card"].get("title", ""))[:100],
+              **({"waits_until": r["due"]} if r.get("held") else {})} for r in records[:12]]
     return "\nOutstanding decisions (persist through compaction): " + json.dumps(short) + (
         " Use hermit_decision to retrieve details or list the rest; update the same id instead of asking twice. "
         "Do not treat a card as answered merely because it disappeared from conversation history. "
-        "For working or uncertain outcomes, check what happened before proposing any retry.")
+        "For working or uncertain outcomes, check what happened before proposing any retry."
+        + (" One with waits_until is put off until that day: don't raise it before then." if any(r.get("held") for r in records[:12]) else ""))
 
 
 def handle(args, session_id=None, **_kwargs):

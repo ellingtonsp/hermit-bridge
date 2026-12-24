@@ -50,7 +50,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import jwt
-from hermit_decisions import DecisionStore
+from hermit_decisions import DecisionStore, day_of
 try:
     import yaml
 except ImportError:
@@ -4000,7 +4000,8 @@ def settle_cards(run_check=None) -> int:
         return 0
     for profile, home in homes().items():
         for session_id in recent_sessions(home, SETTLE_DAYS):
-            _unread, needs = session_counts(home, session_id, 0, closed_cards(profile, session_id))
+            # One put off until its day too: mail sent meanwhile settles it.
+            _unread, needs = session_cards(home, session_id, 0, closed_cards(profile, session_id))
             for need in needs:
                 key = f"{home}:{need['card']}"
                 if key in known or checked >= SETTLE_THREADS:
@@ -4108,6 +4109,10 @@ def settle_loop() -> None:
         except Exception as error:
             print(f"mail notes: {type(error).__name__}", flush=True)
         try:
+            tell_due()
+        except Exception as error:
+            print(f"due cards: {type(error).__name__}", flush=True)
+        try:
             start_page_refresh()
         except Exception as error:
             print(f"pages: {type(error).__name__}", flush=True)
@@ -4122,6 +4127,11 @@ def reply_text(content: str | None) -> str:
 APP_MARKER = "\u2063"
 
 
+def due_said_by(record: dict) -> dict:
+    """A card's day, and whether it still waits for it. Nothing for a card without one."""
+    return {"due": record["due"], "held": record["held"]} if record.get("due") else {}
+
+
 def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False) -> list[dict]:
     if not (home / "hermit/decisions.sqlite3").exists():
         return []
@@ -4133,7 +4143,7 @@ def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False) -> l
         need = card_need(json.dumps({"card": card}))
         if need:
             need.pop("answers", None)
-            need.update(card=record["token"], full=card,
+            need.update(card=record["token"], full=card, **due_said_by(record),
                         fresh=fresh and time.time() - record["updated"] <= FRESH_CARD_SECONDS)
             needs.append(need)
     return needs
@@ -4141,7 +4151,39 @@ def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False) -> l
 
 def session_counts(home: pathlib.Path, session_id: str, read_at: float,
                    closed: set[str] | None = None) -> tuple[int, list[dict]]:
-    """Unread replies and waiting cards. Durable decisions are independent of transcript retention;
+    """Unread replies and the cards waiting on the owner now. One put off until its day isn't among them."""
+    unread, needs = session_cards(home, session_id, read_at, closed)
+    return unread, [need for need in needs if not need.get("held")]
+
+
+def tell_due() -> int:
+    """One notification per chat, in the morning, for the cards that waited for today. Returns how many cards."""
+    if not PREPARE_HOURS[0] <= datetime.datetime.now().hour < PREPARE_HOURS[1]:
+        return 0
+    told = 0
+    for profile, home in homes().items():
+        if not (home / "hermit/decisions.sqlite3").exists():
+            continue
+        chats: dict[str, list[dict]] = {}
+        for record in DecisionStore(home).came_due():
+            chats.setdefault(record["session"], []).append(record)
+        for session_id, records in chats.items():
+            # An older card answered in words is only known to be answered once its chat is read.
+            needs = session_cards(home, session_id, 0, closed_cards(profile, session_id))[1]
+            asking = {need["title"] for need in needs}
+            titles = [str(r["card"].get("title") or "A card")[:80] for r in records
+                      if str(r["card"].get("title") or "")[:120] in asking]
+            if not titles:
+                continue
+            said = f"Due today: {titles[0]}" if len(titles) == 1 else f"{len(titles)} cards are due today: " + ", ".join(titles[:3])
+            told += len(titles)
+            push(profile, said, {"session": session_id}, "hermit.reply")
+    return told
+
+
+def session_cards(home: pathlib.Path, session_id: str, read_at: float,
+                  closed: set[str] | None = None) -> tuple[int, list[dict]]:
+    """Unread replies and unanswered cards, `held` on those that wait for their day. Durable decisions are independent of transcript retention;
     legacy cards keep answer inference and their seven-day policy. `closed` contains app closures."""
     database = home / "state.db"
     if not database.exists():
@@ -4248,7 +4290,7 @@ def session_counts(home: pathlib.Path, session_id: str, read_at: float,
             if record["updated"] < now - NEEDS_DAYS * 86400:
                 decisions.close(session_id, need["card"], "expired", "Expired")
             else:
-                visible.append(need)
+                visible.append({**need, **due_said_by(record)})
     # New decisions are independent of transcript age and survive absent/compacted tool rows.
     visible.extend(durable_needs(home, session_id, fresh=not said and replies_since <= 1))
     return unread, visible
@@ -4579,6 +4621,7 @@ def project_entries(names: set[str], rows: list[tuple] | None = None, waiting: d
             continue
         entries.append({"profile": profile, "session": session_id, "message": row_id, "card": card, "at": stamp,
                         "waiting": row_id in session_waiting(waiting, profile, session_id, state),
+                        "held": waiting.get((profile, session_id, "held"), {}).get(row_id),
                         "settled": settled_how(homes()[profile], row_id) if profile in homes() else None})
     return entries
 
@@ -4851,7 +4894,7 @@ def projects_view() -> dict:
             if app not in entry["apps"]:
                 entry["apps"].append(app)
         if (profile, session_id) not in waiting:
-            waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)
+            waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)[0]
         if row_id in waiting[(profile, session_id)]:
             entry["waiting"] += 1
             if title and (entry["next"] is None or stamp > entry["next"]["at"]):
@@ -5671,7 +5714,8 @@ def brief_evidence(cards: list[dict], mail: list[dict], record: dict | None = No
         card = entry["card"]
         status = "done: " + {"replied": "the owner replied", "sent": "the owner sent it", "fyi": "the owner was only copied",
                              "newer": "newer mail in the thread"}.get(entry["settled"]["how"], "dealt with") \
-            if entry.get("settled") else ("waiting on the owner" if entry.get("waiting") else None)
+            if entry.get("settled") else ("waiting on the owner" if entry.get("waiting") else
+                                          f"ready, and put off until {entry['held']}" if entry.get("held") else None)
         fields = "; ".join(f"{f.get('label')}: {f.get('value')}" for f in card.get("fields") or [] if isinstance(f, dict))
         shown.append({"id": f"c{index}", "when": when_said(entry["at"]), "bot": entry["profile"],
                       "title": str(card.get("title") or "")[:160], "body": str(card.get("body") or "")[:300],
@@ -5893,7 +5937,7 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
              "written": time.time(), "basis": basis,
              "questions": open_questions(answer.get("questions"), project) if project.get("built") else [],
              "decisions": clean_decisions(answer.get("decisions"), shown, points, project,
-                                          {c["message"] for c in cards if c.get("waiting")}),
+                                          {c["message"] for c in cards if c.get("waiting") or c.get("held")}),
              "notes_at": notes_at(project), "people": people, "mail": len(mail)}
     try:
         brief["dashboard"] = clean_dashboard(answer.get("dashboard"), shown + before, points | before_points, project)
@@ -6047,7 +6091,7 @@ def write_drafts(slug: str, cards: list[dict], mail: list[dict], shown: list[dic
     store = load_projects()
     project = store["projects"].get(slug) or {}
     brief = project.get("brief") or {}
-    waiting = {c["message"] for c in cards if c.get("waiting")}
+    waiting = {c["message"] for c in cards if c.get("waiting") or c.get("held")}
     items = [a for a in brief.get("actions") or [] if a.get("who") == "you"
              and not any(e.get("kind") == "card" and e.get("message") in waiting for e in a["evidence"])]
     accounts = calendar_accounts() if items and page_drafts(project, store) else []
@@ -6297,7 +6341,7 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
         return 0
     if not PREPARE_HOURS[0] <= datetime.datetime.fromtimestamp(now).hour < PREPARE_HOURS[1]:
         return 0  # the next brief after the night picks them up
-    waiting = {e["message"] for e in cards if e.get("waiting")}
+    waiting = {e["message"] for e in cards if e.get("waiting") or e.get("held")}
     done = project.get("prepared") or {}
     day = datetime.date.fromtimestamp(now).isoformat()
     today = sum(1 for p in store["projects"].values() if p.get("area") == project.get("area")
@@ -6316,7 +6360,7 @@ def prepare_actions(slug: str, brief: dict, cards: list[dict], post=profile_api,
         at = done.get(prepare_key(slug, item))
         if at is not None and not (due and datetime.date.fromtimestamp(float(at)).isoformat() < due):
             continue
-        # Already a card waiting on the owner: it's ready to approve as it is.
+        # Already a card waiting on the owner, now or on its day: it's ready to approve as it is.
         if any(e.get("kind") == "card" and e.get("message") in waiting for e in item.get("evidence") or []):
             continue
         wanted.append(item)
@@ -8047,21 +8091,23 @@ def answer_suggestion(fields: dict) -> None:
 
 
 def session_waiting(cache: dict, profile: str, session_id: str, state: dict) -> set[str]:
-    """`waiting_cards`, worked out once per session for one page."""
+    """`waiting_cards`, worked out once per session for one page. The day of each card put off is kept beside it."""
     if (profile, session_id) not in cache:
-        cache[(profile, session_id)] = waiting_cards(profile, session_id, state)
+        cache[(profile, session_id)], cache[(profile, session_id, "held")] = waiting_cards(profile, session_id, state)
     return cache[(profile, session_id)]
 
 
-def waiting_cards(profile: str, session_id: str, state: dict) -> set[str]:
-    """The cards in one session still waiting on the owner, by message id, as the inbox works it out."""
+def waiting_cards(profile: str, session_id: str, state: dict) -> tuple[set[str], dict[str, str]]:
+    """The cards in one session still waiting on the owner, by message id, as the inbox works it out, and the day
+    each one put off comes back."""
     home = homes().get(profile)
     if not home:
-        return set()
+        return set(), {}
     key = inbox_key(profile, session_id)
     closed = {k[len(key) + 1:] for k in state.get("closed", {}) if k.startswith(f"{key}:")}
-    _unread, needs = session_counts(home, session_id, 0, closed)
-    return {str(need.get("card")) for need in needs if need.get("card")}
+    _unread, needs = session_cards(home, session_id, 0, closed)
+    return ({str(need["card"]) for need in needs if need.get("card") and not need.get("held")},
+            {str(need["card"]): need["due"] for need in needs if need.get("card") and need.get("held")})
 
 
 @contextlib.contextmanager
@@ -8090,9 +8136,13 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
     # A session seen for the first time starts read, or every old reply would count as new.
     read_at = state["read"].setdefault(key, time.time())
     closed = {key[len(inbox_key(profile, session_id)) + 1:] for key in state.get("closed", {}) if key.startswith(f"{inbox_key(profile, session_id)}:")}
-    unread, needs = session_counts(homes()[profile], session_id, read_at, closed)
+    unread, cards = session_cards(homes()[profile], session_id, read_at, closed)
     # Whether a card belongs to the latest reply only matters to notifications.
-    needs = [{name: value for name, value in need.items() if name != "fresh"} for need in needs]
+    needs = [{name: value for name, value in need.items() if name not in ("fresh", "held")}
+             for need in cards if not need.get("held")]
+    # Apart from the rest, so an app that doesn't know about days never shows one as waiting.
+    upcoming = sorted(({name: value for name, value in need.items() if name not in ("fresh", "held")}
+                       for need in cards if need.get("held")), key=lambda need: need["due"])
     if key in state["marked"]:
         unread = max(unread, 1)
     with lock:
@@ -8101,7 +8151,7 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
     needs = [{"kind": "approval", "title": str(p.get("description") or p.get("question") or "")[:120]}
              for p in pending] + needs
     working = (current is not None and current.running) or time.time() - activity.get(session_id, 0) < WORKING_SECONDS
-    item = {"session": session_id, "unread": unread, "working": working, "needs": needs}
+    item = {"session": session_id, "unread": unread, "working": working, "needs": needs, "upcoming": upcoming}
     if (needs or unread) and private_preview(session_id, homes()[profile] / "state.db", needs):
         item["private"] = True  # the widgets leave out what it says
     if working and (step := steps.get(session_id)):
@@ -8166,6 +8216,21 @@ def inbox_close(profile: str, session_id: str, card: str, how: str, label: str |
         if label or how == "dismissed":
             answers = dict(list({**answers, key: (label or "Not needed")[:60]}.items())[-INBOX_CLOSED_KEPT:])
         write_json(INBOX, {**state, "closed": closed, "answers": answers})
+
+
+def inbox_move(profile: str, session_id: str, card: str, day: str | None) -> None:
+    """You put a card off until a day, or brought one back now."""
+    if day and day_of(day) is None:
+        raise VoiceError("Which day?")
+    if day and not datetime.date.today().isoformat() < day <= (datetime.date.today() + datetime.timedelta(days=366)).isoformat():
+        raise VoiceError("Pick a day in the next year.")
+    home = homes()[profile]
+    decisions = DecisionStore(home)
+    decisions.sync(home, session_id)
+    try:
+        decisions.move(session_id, card, day)
+    except ValueError as error:
+        raise VoiceError(f"{error}.") from None
 
 
 def card_answers(profile: str, session_id: str) -> dict:
@@ -13857,6 +13922,11 @@ class Handler(BaseHTTPRequestHandler):
                 inbox_close(fields["profile"], str(fields["session"]), str(fields["card"]),
                             "dismissed" if fields.get("dismissed") is True else "answered", label)
                 return self.json(200, {})
+            if path == "/inbox/move":
+                if not (str(fields.get("card") or "").isdigit() or str(fields.get("card") or "").startswith("decision:")):
+                    return self.json(400, {"error": {"message": "Which card?"}})
+                return self.guarded(lambda: inbox_move(fields["profile"], str(fields["session"]), str(fields["card"]),
+                                                       str(fields["day"]) if fields.get("day") else None) or {})
             inbox_mark(fields["profile"], str(fields["session"]), fields.get("unread") is True)
             self.json(200, {})
         except ValueError:
@@ -14352,7 +14422,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(403, {"error": {"message": str(error)}})
         if path == "/live/register":
             return self.live_register(header)
-        if path == "/inbox/state" or path == "/inbox/read" or path == "/inbox/close":
+        if path == "/inbox/state" or path == "/inbox/read" or path == "/inbox/close" or path == "/inbox/move":
             return self.inbox(path, header)
         if path == "/voice/key":
             return self.save_voice_key(header)

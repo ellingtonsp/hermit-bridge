@@ -4,6 +4,7 @@ Only stdlib: the bridge and plugin use the same SQLite transactions across proce
 This store never executes a card action.
 """
 from contextlib import contextmanager
+import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -12,6 +13,25 @@ import time
 import uuid
 
 TERMINAL = {'answered', 'dismissed', 'superseded', 'expired'}
+MORNING = 7  # the hour a card that waited for its day starts asking
+TRANSCRIPT_DAYS = 6  # a card known only from the chat is let go after a week
+
+
+def day_of(value):
+    """A day as YYYY-MM-DD, or None for anything else."""
+    try:
+        text = str(value or '')
+        return text if datetime.date.fromisoformat(text).isoformat() == text else None
+    except ValueError:
+        return None
+
+
+def is_held(due, since, now=None):
+    """Whether a card still waits for its day. One sent on that day or after it asks at once."""
+    if not due or due <= datetime.date.fromtimestamp(since).isoformat():
+        return False
+    opens = datetime.datetime.combine(datetime.date.fromisoformat(due), datetime.time(MORNING))
+    return (time.time() if now is None else now) < opens.timestamp()
 
 
 def canonical(card):
@@ -52,6 +72,10 @@ class DecisionStore:
                 CREATE TABLE IF NOT EXISTS cursors (session TEXT PRIMARY KEY, row_id INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS claims (session TEXT NOT NULL, id TEXT NOT NULL,
                     revision INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY(session,id,revision));
+                CREATE TABLE IF NOT EXISTS moves (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
+                    was TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session,id));
+                CREATE TABLE IF NOT EXISTS told (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
+                    PRIMARY KEY(session,id));
             ''')
             db.execute('BEGIN IMMEDIATE')
             db.execute("INSERT OR IGNORE INTO identity VALUES ('namespace', ?)", (uuid.uuid4().hex,))
@@ -100,6 +124,54 @@ class DecisionStore:
             card['decision'] = {'token': self.token(row['id'], row['revision'], row['session']), 'revision': row['revision'],
                                 'state': row['state']}
         return card
+
+    def _due(self, db, row, card):
+        """(day, since when): the owner's own move, until the bot gives the card a different day; else the card's."""
+        said = day_of(card.get('due'))
+        moved = db.execute('SELECT * FROM moves WHERE session=? AND id=?', (row['session'], row['id'])).fetchone()
+        if moved and moved['was'] == (said or ''):
+            return moved['day'] or None, moved['at']
+        return said, row['updated']
+
+    def _record(self, db, row, now=None):
+        card = self._card(db, row)
+        due, since = self._due(db, row, card)
+        return {**dict(row), 'card': card, 'token': self.token(row['id'], row['revision'], row['session']),
+                'due': due, 'held': row['state'] == 'open' and is_held(due, since, now)}
+
+    def move(self, session, ref, day, now=None):
+        """The owner's choice of when a card asks: a day, or None for now."""
+        now = time.time() if now is None else now
+        if day is not None and day_of(day) is None:
+            raise ValueError('Which day?')
+        with self.db() as db:
+            row = self._resolve(db, session, ref)
+            if row['state'] != 'open':
+                raise ValueError('This card is no longer waiting')
+            if day and not row['managed']:
+                last = datetime.date.fromtimestamp(row['updated'] + TRANSCRIPT_DAYS * 86400).isoformat()
+                if day > last:
+                    raise ValueError('This older card can only wait until ' + last)
+            said = day_of(self._card(db, row).get('due')) or ''
+            db.execute('INSERT OR REPLACE INTO moves VALUES (?,?,?,?,?)', (session, row['id'], day or '', said, now))
+            db.execute('DELETE FROM told WHERE session=? AND id=?', (session, row['id']))
+
+    def came_due(self, now=None):
+        """The cards whose day has come since they were put off, each once."""
+        now = time.time() if now is None else now
+        with self.db() as db:
+            found = []
+            for row in db.execute("SELECT * FROM decisions WHERE state='open' ORDER BY updated,id").fetchall():
+                due, since = self._due(db, row, self._card(db, row))
+                # Never held: it asked from the start.
+                if not is_held(due, since, since) or is_held(due, since, now):
+                    continue
+                told = db.execute('SELECT day FROM told WHERE session=? AND id=?', (row['session'], row['id'])).fetchone()
+                if told and told[0] == due:
+                    continue
+                db.execute('INSERT OR REPLACE INTO told VALUES (?,?,?)', (row['session'], row['id'], due))
+                found.append(self._record(db, row, now))
+            return found
 
     def _put(self, db, session, card, stamp, managed, row_id=None):
         if not session or not isinstance(card, dict) or not card.get('app') or not card.get('title'):
@@ -176,20 +248,18 @@ class DecisionStore:
     def get(self, session, ref):
         with self.db() as db:
             row = self._resolve(db, session, ref)
-            return {**dict(row), 'card': self._card(db, row), 'token': self.token(row['id'], row['revision'], row['session'])}
+            return self._record(db, row)
 
     def managed_cards(self, since):
         with self.db() as db:
             rows = db.execute("SELECT * FROM decisions WHERE managed=1 AND (updated>? OR state='open') "
                               "ORDER BY updated DESC,id", (since,)).fetchall()
-            return [{**dict(row), 'card': self._card(db, row),
-                     'token': self.token(row['id'], row['revision'], row['session'])} for row in rows]
+            return [self._record(db, row) for row in rows]
 
     def list(self, session, state=None):
         with self.db() as db:
             rows = db.execute('SELECT * FROM decisions WHERE session=? ORDER BY updated DESC,id', (session,)).fetchall()
-            return [{**dict(row), 'card': self._card(db, row), 'token': self.token(row['id'], row['revision'], row['session'])}
-                    for row in rows if state is None or row['state'] == state]
+            return [self._record(db, row) for row in rows if state is None or row['state'] == state]
 
     def _close(self, db, row, state, reason, replacement=None):
         if row['state'] == 'working':
