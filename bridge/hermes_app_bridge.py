@@ -151,9 +151,9 @@ SIGNALS_STATE = STATE / "signals.json"
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
 KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
-                     "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh")
+                     "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
 # Switches that are on until someone turns them off.
-ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh")
+ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
 # Works for anyone. Rules for your own workspaces go in links.json.
 BASE_LINK_RULES = [{"pattern": r"\b([\w.-]+/[\w.-]+)#(\d+)\b", "url": "https://github.com/$1/issues/$2"}]
 WORKING_SECONDS = 180
@@ -4691,6 +4691,7 @@ def subject_view(name: str) -> dict:
             "private": is_private(project),
             "drafts": shown_drafts(project, store),
             "sent": [x for x in project.get("sent") or [] if time.time() - float(x.get("at") or 0) < DRAFT_SENT_SHOWN][-3:],
+            "next": shown_step(next_step(project, store, entries)) if briefed else None, "did": step_done(project),
             "brief": shown_brief(project) if briefed else None}
 
 
@@ -4877,7 +4878,7 @@ def projects_view() -> dict:
         slug = project_slug(subject_slug(card.get("subject")), store)
         entry = found.setdefault(slug, {"name": " ".join(str(card.get("subject")).split())[:60], "cards": 0,
                                         "waiting": 0, "bots": set(), "at": 0.0, "apps": [], "latest": None,
-                                        "next": None, "titles": [], "areas": collections.Counter()})
+                                        "next": None, "titles": [], "waits": [], "areas": collections.Counter()})
         entry["cards"] += 1
         if len(entry["titles"]) < 3 and str(card.get("title") or "")[:120] not in entry["titles"]:
             entry["titles"].append(str(card.get("title") or "")[:120])
@@ -4893,10 +4894,12 @@ def projects_view() -> dict:
             app = "calendar" if source["kind"] == "event" else source["kind"]
             if app not in entry["apps"]:
                 entry["apps"].append(app)
-        if (profile, session_id) not in waiting:
-            waiting[(profile, session_id)] = waiting_cards(profile, session_id, state)[0]
-        if row_id in waiting[(profile, session_id)]:
+        waits = session_waiting(waiting, profile, session_id, state)
+        if (day := waiting.get((profile, session_id, "held"), {}).get(row_id)):
+            entry["waits"].append({"message": row_id, "held": day, "at": stamp, "profile": profile})
+        if row_id in waits:
             entry["waiting"] += 1
+            entry["waits"].append({"message": row_id, "waiting": True, "at": stamp, "profile": profile})
             if title and (entry["next"] is None or stamp > entry["next"]["at"]):
                 entry["next"] = {"title": title, "at": stamp, "by": profile}
     result, unkept = [], {}
@@ -4932,6 +4935,9 @@ def projects_view() -> dict:
         if with_areas:
             # Quiet goes by new cards, not by the owner tidying it.
             result[-1]["state"] = effective_state(kept, seen.get("at") or float(kept.get("created") or 0), store)
+        if kept and (with_areas or kept.get("built")):
+            step = next_step(kept, store, seen.get("waits", []), at=seen.get("at"), brief_only=True)
+            result[-1]["step"] = {k: step[k] for k in ("do", "text")} if step else None
     result.sort(key=lambda p: (PROJECT_STATES.index(p["state"]), p["order"] if p["order"] is not None else 1e9,
                                -p["at"]))
     view = {"projects": result, "types": [{"name": n, "key": t["key"]} for n, t in sorted(store["types"].items())],
@@ -5818,7 +5824,7 @@ PASSING = re.compile(r"\b(today|tonight|tomorrow|yesterday|(this|next|last) (wee
 BRIEF_KEEPS = 3 * 86400
 
 
-BRIEF_ASKS = 2  # raised when briefs are asked for something new, so ones kept as they are get written again
+BRIEF_ASKS = 3  # raised when briefs are asked for something new, so ones kept as they are get written again
 
 
 def brief_basis(shown: list[dict], points: dict, project: dict, area: dict) -> str:
@@ -5826,13 +5832,14 @@ def brief_basis(shown: list[dict], points: dict, project: dict, area: dict) -> s
     held = [BRIEF_ASKS, [{k: v for k, v in e.items() if k not in WHEN_KEYS} for e in shown],
             sorted(p["at"] for p in points.values() if p["kind"] in ("card", "mail")),
             [s.get("at") for s in project.get("said") or []],
-            [project.get(k) for k in ("name", "outcome", "due", "stage", "dashboard")], area.get("name"), area.get("stages")]
+            [project.get(k) for k in ("name", "outcome", "due", "stage", "dashboard")], area.get("name"), area.get("stages"),
+            came_back(project)]
     return hashlib.sha256(json.dumps(held, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
 def still_true(brief: dict, basis: str, now: float) -> bool:
     """Whether a brief can stay as it is: written lately from the same things, in words that don't go stale."""
-    words = json.dumps([brief.get(k) for k in ("line", "information", "actions", "decisions", "dashboard")], ensure_ascii=False)
+    words = json.dumps([brief.get(k) for k in ("line", "information", "actions", "decisions", "dashboard", "next")], ensure_ascii=False)
     return brief.get("basis") == basis and now - float(brief.get("written") or 0) < BRIEF_KEEPS and not PASSING.search(words)
 
 
@@ -5884,7 +5891,7 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
     # What the dashboard had is only for the next one: a fact in the brief still rests on what's read now.
     before, before_points = dashboard_before(project) if choice != "none" else ([], {})
     messages = [{"role": "system", "content": BRIEF_INSTRUCTIONS + (BRIEF_QUESTIONS if project.get("built") else "")
-                 + BRIEF_DECISIONS + BRIEF_PRIVATE + (BRIEF_DASHBOARD if choice != "none" else "")},
+                 + BRIEF_DECISIONS + BRIEF_PRIVATE + (BRIEF_NEXT if integration_on("nextStep") else "") + (BRIEF_DASHBOARD if choice != "none" else "")},
                 {"role": "user", "content": json.dumps({
                     "project": project.get("name") or slug, "today": datetime.date.today().strftime("%A %B %-d, %Y"),
                     "area": area.get("name"), "stages": area.get("stages"),
@@ -5892,9 +5899,10 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
                     **({"due": project["due"]["date"]} if project.get("due") else {}),
                     **({} if area.get("record") else {"stage": project.get("stage")}),
                     **({"the owner said": said} if (said := owner_said(project)) else {}),
+                    **step_history(project),
                     **({"the owner chose": choice} if choice in DASHBOARD_KINDS else {}),
                     "evidence": shown + before}, ensure_ascii=False)}]
-    response = front_request(model, messages, None, max_tokens=3500, post=post, temperature=0, seconds=BACKFILL_SECONDS)
+    response = front_request(model, messages, None, max_tokens=4000, post=post, temperature=0, seconds=BACKFILL_SECONDS)
     text = str((((response.get("choices") or [{}])[0] or {}).get("message") or {}).get("content") or "")
     text = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S)
     answer = json.loads(text[text.index("{"):text.rindex("}") + 1])
@@ -5938,7 +5946,9 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
              "questions": open_questions(answer.get("questions"), project) if project.get("built") else [],
              "decisions": clean_decisions(answer.get("decisions"), shown, points, project,
                                           {c["message"] for c in cards if c.get("waiting") or c.get("held")}),
-             "notes_at": notes_at(project), "people": people, "mail": len(mail)}
+             "notes_at": notes_at(project), "people": people, "mail": len(mail),
+             "newest": max((float(p["at"] or 0) for p in points.values() if p["kind"] in ("card", "mail", "note")), default=0)}
+    brief["next"] = clean_next(answer.get("next"), answer.get("actions"), brief, shown, points, record)
     try:
         brief["dashboard"] = clean_dashboard(answer.get("dashboard"), shown + before, points | before_points, project)
     except Exception as error:  # a page without one still says where it stands
@@ -5968,6 +5978,374 @@ def write_brief(slug: str, cards: list[dict], post=None, unless_same: bool = Fal
         write_drafts(slug, cards, mail, shown, post=post)
     except Exception as error:  # the page is whole without them, and the next brief tries again
         print(f"projects: no drafts for {slug}: {type(error).__name__}", flush=True)
+
+
+# ---- The next step: one thing each project should do next, which a tap does. The brief's model proposes it and a few
+# others; the bridge checks each is something it can really do now, words the buttons itself so they say what happens,
+# and has a step of its own when the model's is spent. Stopping is a step too: wait, put on hold, archive.
+
+BRIEF_NEXT = """
+
+Also add "next": the one thing that should happen next, for the owner to approve with a tap. Every project has one,
+even when it's to stop:
+ {"text": "what to do, 3 to 12 words, starting with a verb", "why": "one short sentence: why this, and why now",
+  "do": ACTION, "others": [up to 3 more ACTIONs that would also make sense, best first], "evidence": ["m2"]}
+ACTION is one of:
+ {"kind": "decide"}: the first of "decisions" has to be settled before anything else can move.
+ {"kind": "item", "item": 2}: do the second of your "actions", counting from 1. Only one whose "who" is "you".
+ {"kind": "ask", "ask": "one sentence to an assistant, under 25 words"}: an assistant looks something up or prepares it,
+   such as a follow-up to someone who hasn't answered.
+ {"kind": "record", "field": "Status", "to": "Closed"}: change a field of the record, in the record's own words.
+ {"kind": "wait", "until": "YYYY-MM-DD"}: it's with somebody else or for a later day, and nothing before then helps.
+ {"kind": "quiet"}: on hold, with no day in sight.
+ {"kind": "archive"}: over. What done looks like has happened, it was turned down or called off, something else took its
+   place, or it was a one-off with nothing left to do.
+Say archive plainly when it's over: a list of finished things helps nobody. Never while something is still owed to the
+owner or by them, or a day ahead still matters. When the other side said no or chose somebody else, it's over
+unless the owner said they'd try again: don't think up a new angle to keep it going. Silence alone is a reason to follow
+up, wait or put it on hold, not proof it's over. "others" are real alternatives, not the same thing in other words. "the owner passed on" lists steps
+they turned down, and "already done or asked for" what's under way: propose neither unless something newer calls for it."""
+
+STEP_KINDS = ("decide", "item", "ask", "record", "wait", "quiet", "archive")
+STEP_OPTIONS = 3
+STEP_WAIT = 7           # days, when nothing says which day to look again
+STEP_PASSED = 3         # days a step turned down stays away
+STEP_PASSED_STOP = 14   # and one that would put the project away
+STEP_SHOWN = 86400      # how long what was done can be undone from the page
+step_lock = threading.Lock()
+
+
+def plain_day(day: str) -> str:
+    found = datetime.date.fromisoformat(day)
+    return found.strftime("%b %-d" if found.year == datetime.date.today().year or
+                          (found - datetime.date.today()).days < 180 else "%b %-d, %Y")
+
+
+def clean_action(raw, actions, brief: dict, have: set[float], record: dict | None) -> dict | None:
+    """One proposed step as something the bridge can do, or nothing."""
+    kind = raw.get("kind") if isinstance(raw, dict) else None
+    if kind not in STEP_KINDS:
+        return None
+    if kind == "item":
+        index, listed = raw.get("item"), actions if isinstance(actions, list) else []
+        if not isinstance(index, int) or isinstance(index, bool) or not 1 <= index <= len(listed):
+            return None
+        # By its words: the list the owner sees leaves out what had no evidence.
+        said = listed[index - 1]
+        words = " ".join(str((said if isinstance(said, dict) else {}).get("text") or "").split())[:300]
+        return {"kind": kind, "text": words} if any(a["text"] == words and a["who"] == "you" for a in brief["actions"]) else None
+    if kind == "ask":
+        words = " ".join(str(raw.get("ask") or "").split())
+        return {"kind": kind, "ask": words} if words and len(words) <= 240 and not made_up(words, have) else None
+    if kind == "record":
+        label = " ".join(str(raw.get("field") or "").split()).lower()
+        field = next((f for f in (record or {}).get("fields") or [] if f["label"].lower() == label), None)
+        to = " ".join(str(raw.get("to") or "").split())
+        # Short values only, such as a status or a day: a long note is changed in its own editor.
+        ok = field and to and len(to) <= 80 and len(str(field.get("value") or "")) < SOURCE_VALUE_WAS and not made_up(to, have)
+        return {"kind": kind, "field": field["label"], "to": to} if ok else None
+    if kind == "wait":
+        day = record_date(raw.get("until"))
+        return {"kind": kind, "until": day} if day else None
+    return {"kind": kind}
+
+
+def clean_next(raw, actions, brief: dict, shown: list[dict], points: dict, record: dict | None) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    # When something was said counts here, unlike in a figure: "waiting since Dec 20" is worth saying.
+    have = numbers_in(json.dumps(shown, ensure_ascii=False))
+    found = [clean_action(a, actions, brief, have, record)
+             for a in [raw.get("do"), *(raw["others"] if isinstance(raw.get("others"), list) else [])[:4]]]
+    lead, others = found[0], [a for a in found[1:] if a]
+    text, why = (" ".join(str(raw.get(k) or "").split()) for k in ("text", "why"))
+    ids = raw.get("evidence") if isinstance(raw.get("evidence"), list) else []
+    # The day it says to wait for is the model's to choose, so naming it isn't making one up.
+    if lead and lead["kind"] == "wait":
+        have = have | numbers_in(lead["until"])
+    return {"do": lead, "others": others, "text": text if 0 < len(text) <= 120 and not made_up(text, have) else "",
+            "why": why if len(why) <= 240 and not made_up(why, have) else "",
+            "evidence": [points[e] for e in ids if isinstance(e, str) and e in points][:3]} if lead or others else None
+
+
+def step_key(action: dict) -> str:
+    """A step by what it does, so the same one in other words is still the same."""
+    what = subject_slug(action.get("text") or action.get("ask") or "") or action.get("until") or \
+        f"{action.get('field', '')}:{action.get('to', '')}"
+    return hashlib.sha256(f"{action['kind']}|{what}".encode()).hexdigest()[:12]
+
+
+def came_back(project: dict) -> bool:
+    """Whether the day the owner chose to look at it again is here."""
+    until = (project.get("parked") or {}).get("until")
+    return bool(until) and until <= datetime.date.today().isoformat()
+
+
+def step_history(project: dict) -> dict:
+    """What the next brief should know of the steps before it."""
+    now = time.time()
+    passed = [p["text"] for p in (project.get("passed") or {}).values() if p.get("text") and now - float(p["at"]) < STEP_PASSED_STOP * 86400]
+    did = [f"{x['text']} ({when_said(float(x['at']))})" for x in project.get("stepped") or [] if now - float(x["at"]) < 30 * 86400]
+    return {**({"the owner passed on": passed} if passed else {}), **({"already done or asked for": did} if did else {})}
+
+
+def step_bot(project: dict, area: dict, entries: list[dict]) -> str | None:
+    """Who does what a step asks for: the area's bot that writes about it most, else the one that looks things up."""
+    counts = collections.Counter(e["profile"] for e in entries)
+    known, own = homes(), area.get("bots") or []
+    return next((b for b, _ in counts.most_common() if b in known and (b in own or not own)), None) or lead_bot(project, area)
+
+
+def step_offer(action: dict, project: dict, store: dict, entries: list[dict], brief_only: bool = False) -> dict | None:
+    """What a step's button does right now and says, or nothing when it can't be done or already is."""
+    area = store["areas"].get(project.get("area") or "") or {}
+    brief, kind, today = project.get("brief") or {}, action["kind"], datetime.date.today()
+    waiting = {e["message"] for e in entries if e.get("waiting")}
+    offer = {"id": step_key(action), "do": kind, "action": action}
+    if kind == "decide":
+        return {**offer, "text": brief["decisions"][0]["question"] if brief.get("decisions") else brief["questions"][0],
+                "label": "Decide"} if brief.get("decisions") or brief.get("questions") else None
+    if kind == "card":
+        return {**offer, "text": "Answer what's waiting", "label": "Answer it"} if waiting else None
+    if kind == "archive":
+        # Never put away with something still waiting on the owner, or a day ahead.
+        due = (project_due(project, area) or {}).get("date") or ""
+        if waiting or any(e.get("held") for e in entries) or due >= today.isoformat():
+            return None
+        return {**offer, "text": "Archive this project", "label": "Archive it", "detail": "Its chats and cards stay."}
+    if kind == "quiet":
+        return {**offer, "text": "Put this on hold", "label": "Put it on hold", "detail": "Moves to Quiet until you bring it back."} \
+            if project.get("state") != "quiet" else None
+    if kind == "wait":
+        if not today.isoformat() < action["until"] <= (today + datetime.timedelta(days=370)).isoformat():
+            return None
+        day = plain_day(action["until"])
+        return {**offer, "text": f"Check back on {day}", "label": f"Check back {day}", "detail": "Or sooner, if something new comes in."}
+    if kind == "record":
+        record = project_record(project, area) if area.get("record") else None
+        held = next((f for f in (record or {}).get("fields") or [] if f["label"] == action["field"]), None)
+        if not held or same_value(str(held.get("value") or ""), action["to"]) or not record.get("url") \
+                or not record_reader(area, project.get("area"), store):
+            return None
+        words = f"Change {action['field']} to {plain_day(day) if (day := record_date(action['to'])) else action['to']}"
+        return {**offer, "text": words, "label": words,
+                "detail": f"In {area['record']}. It says {clipped(str(held.get('value') or 'nothing'), 60)} now."}
+    item = None
+    if kind in ("item", "done"):
+        item = next((a for a in brief.get("actions") or [] if a["text"] == action["text"] and a["who"] == "you"), None)
+        if not item:
+            return None
+    if kind == "done":
+        return {**offer, "text": item["text"], "label": "It's done already"}
+    if kind == "item":
+        offer["text"] = item["text"]
+        if (draft := next((d for d in shown_drafts(project, store) if d["for"] == item["text"]), None)):
+            # One with a gap can't go until what fills it is settled.
+            if re.search(r"\[[^\]]+\](?!\()", draft.get("body") or "") and (first := step_offer({"kind": "decide"}, project, store, entries)):
+                return first
+            return {**offer, "do": "draft", "draft": draft["id"], "label": "Review it"}
+        if any(e.get("kind") == "card" and e.get("message") in waiting for e in item.get("evidence") or []):
+            return {**offer, "do": "card", "label": "Answer it"}
+    if brief_only:
+        return {**offer, "text": offer.get("text") or action["ask"]}
+    profile = step_bot(project, area, entries)
+    if not profile or not bot_chat_session(profile):
+        return {**offer, "id": step_key({**action, "kind": "done"}), "do": "done", "action": {**action, "kind": "done"},
+                "label": "Mark it done"} if item else None
+    name = bot_name(profile, homes()[profile])
+    return {**offer, "text": offer.get("text") or action["ask"], "bot": profile,
+            "label": f"Have {name} prepare it" if item else f"Ask {name}",
+            "detail": "It comes back as a card. Nothing is sent until you approve it." if item else action["ask"]}
+
+
+def own_steps(project: dict, store: dict, entries: list[dict], at: float) -> tuple[list[dict], list[dict]]:
+    """The bridge's own steps, each with why: those that come before the model's other ideas, and those after."""
+    area, brief = store["areas"].get(project.get("area") or "") or {}, project.get("brief") or {}
+    first, then, archive = [], [], {"kind": "archive"}
+    stage = shown_stage(project, store)
+    if area.get("record") and FINISHED_STAGE.fullmatch(stage or ""):
+        first.append((archive, f"{area['record']} says {stage}."))
+    if any(e.get("waiting") for e in entries):
+        then.append(({"kind": "card"}, ""))
+    then.append(({"kind": "decide"}, ""))
+    quiet = effective_state(project, at, store) == "quiet"
+    since = f"Nothing new has come in since {datetime.datetime.fromtimestamp(at).strftime('%b %-d')}." if at else ""
+    if quiet:
+        then.append((archive, since))
+    day = datetime.date.today().isoformat()
+    mine = [a for a in brief.get("actions") or [] if a.get("who") == "you"]
+    now, later = [], []
+    for item in mine:
+        due = item_due(item, project, area)
+        (later if due and due > day else now).append((due, item))
+    then += [({"kind": "item", "text": item["text"]}, "") for _due, item in now]
+    if later:
+        due, item = min(later, key=lambda x: x[0])
+        then.append(({"kind": "wait", "until": due}, f"{item['text'].rstrip('.')} is for {plain_day(due)}."))
+    if any(a.get("who") in ("them", "bot") for a in brief.get("actions") or []):
+        week = (datetime.date.today() + datetime.timedelta(days=STEP_WAIT)).isoformat()
+        then.append(({"kind": "wait", "until": week}, "What's open is with somebody else."))
+    if brief and not (brief.get("actions") or quiet):
+        then.append((archive, "Nothing is open here."))
+    return [{**a, "why": why} for a, why in first], [{**a, "why": why} for a, why in then]
+
+
+def next_step(project: dict, store: dict, entries: list[dict], at: float | None = None, brief_only: bool = False) -> dict | None:
+    """The step a project's page leads with, and the other ways to go. `brief_only` is for a list: just what it is."""
+    if not integration_on("nextStep") or project.get("state") == "archived" or not project.get("name"):
+        return None
+    brief, now = project.get("brief") or {}, time.time()
+    if at is None:
+        at = max((e["at"] for e in entries), default=0)
+    at = at or float(project.get("created") or 0)
+    parked = project.get("parked") or {}
+    news = max([float(brief.get("newest") or 0)] + [float(e.get("at") or 0) for e in entries if e.get("waiting")])
+    if parked and not came_back(project) and news <= float(parked["at"]):
+        return {"id": "parked", "do": "parked", "text": f"Checking back on {plain_day(parked['until'])}", "until": parked["until"],
+                "label": "Look at it now", "options": [], "evidence": []}
+    proposed = brief.get("next") or {}
+    first, then = own_steps(project, store, entries, at)
+    said = {"text": proposed.get("text"), "why": proposed.get("why"), "evidence": proposed.get("evidence") or []}
+    tries = [(proposed["do"], said)] if proposed.get("do") else []
+    tries += [(a, {"why": a["why"]}) for a in first] + [(a, {}) for a in proposed.get("others") or []] \
+        + [(a, {"why": a["why"]}) for a in then]
+    passed = {key for key, p in (project.get("passed") or {}).items()
+              if now - float(p["at"]) < (STEP_PASSED_STOP if p.get("stop") else STEP_PASSED) * 86400}
+    offers, seen = [], set()
+    for action, words in tries:
+        action = {k: v for k, v in action.items() if k != "why"}
+        offer = step_offer(action, project, store, entries, brief_only)
+        # Two days to wait for, or two ways to answer cards, are one choice.
+        kind = offer and (offer["do"] if offer["do"] in ("wait", "card", "decide") else offer["id"])
+        if offer and offer["do"] == "quiet" and effective_state(project, at, store) == "quiet":
+            continue  # it went quiet by itself
+        if not offer or passed & {offer["id"], step_key(action), action["kind"]} or kind in seen:
+            continue
+        seen.add(kind)
+        item = next((a for a in brief.get("actions") or [] if a["text"] == action.get("text")), {})
+        offers.append({**offer, "why": words.get("why") or "", "evidence": words.get("evidence") or item.get("evidence") or [],
+                       **({"text": words["text"]} if words.get("text") and offer["do"] not in ("decide", "card") else {})})
+        if brief_only:
+            return offers[0]
+    if not offers:
+        return None
+    lead, rest = offers[0], [o for o in offers[1:] if o["do"] not in ("decide", "card", "draft")]
+    if lead["action"]["kind"] == "item" and lead["do"] != "done":
+        done = step_offer({"kind": "done", "text": lead["action"]["text"]}, project, store, entries)
+        rest = ([done] if done else []) + rest
+    # Always a way to stop: later, or for good.
+    week = (datetime.date.today() + datetime.timedelta(days=STEP_WAIT)).isoformat()
+    for action in ({"kind": "wait", "until": week}, {"kind": "archive"}):
+        if all(o["do"] != action["kind"] for o in offers) and not passed & {step_key(action), action["kind"]} \
+                and (offer := step_offer(action, project, store, entries)):
+            rest.append(offer)
+    return {**lead, "options": rest[:STEP_OPTIONS]}
+
+
+def shown_step(step: dict | None) -> dict | None:
+    """A step as the app gets it."""
+    if not step:
+        return None
+    options = []
+    for o in step.get("options") or []:
+        # Several can go to the same bot, so each says what it is, and then who does it.
+        if o.get("bot"):
+            o = {**o, "label": o["text"], "detail": f"{bot_name(o['bot'], homes()[o['bot']])} prepares it for you to approve."}
+        options.append({k: o[k] for k in ("id", "do", "label", "detail") if o.get(k)})
+    return {**{k: v for k, v in step.items() if k != "action"}, "options": options}
+
+
+def step_done(project: dict) -> dict | None:
+    """What a tap here did last, and whether it can be taken back."""
+    last = (project.get("stepped") or [None])[-1]
+    if not last or time.time() - float(last["at"]) > STEP_SHOWN:
+        return None
+    return {"text": last["text"], "at": last["at"], "undo": "was" in last}
+
+
+def act_step(fields: dict) -> None:
+    """The owner takes a step their project's page offers, turns it down, or takes the last one back. Its id stands
+    for exactly what the button said, so one that changed since isn't done unseen, nor done twice."""
+    asked = fields["step"]
+    how, wanted = asked.get("do"), str(asked.get("id") or "")
+    with step_lock:
+        store = load_projects()
+        slug = project_slug(subject_slug(fields.get("name")), store)
+        project = store["projects"].get(slug)
+        if not project or how not in ("go", "pass", "undo"):
+            raise VoiceError("That project isn't there any more.")
+        name = project.get("name") or slug
+        if how == "undo":
+            last = (project.get("stepped") or [{}])[-1]
+            if "was" not in last or time.time() - float(last["at"]) > STEP_SHOWN:
+                raise VoiceError("That can't be taken back any more.")
+            if project.get("state", "active") != last["was"]["state"]:
+                shape_project({"name": name, "state": last["was"]["state"]})
+            return keep_step(slug, undo=last["was"])
+        step = next_step(project, store, project_entries(project_names(slug, store)))
+        if step and step["do"] == "parked" and how == "go":
+            return keep_step(slug, park=None)
+        offer = next((o for o in [step, *step["options"]] if o["id"] == wanted), None) if step else None
+        if not offer or offer["do"] == "parked":
+            raise VoiceError("That was updated just now. Take another look first.")
+        kind, action = offer["do"], offer["action"]
+        key = "wait" if kind == "wait" else offer["id"]  # turning a day down turns waiting down
+        if how == "pass":
+            return keep_step(slug, passed=(key, offer["text"], kind in ("archive", "quiet")))
+        was = {"state": project.get("state", "active"), "parked": project.get("parked")}
+        if kind in ("archive", "quiet"):
+            shape_project({"name": name, "state": "archived" if kind == "archive" else "quiet"})
+            return keep_step(slug, did="Archived" if kind == "archive" else "Put on hold", was=was)
+        if kind == "wait":
+            if was["state"] == "quiet":
+                shape_project({"name": name, "state": "active"})  # a quiet one isn't looked at again
+            return keep_step(slug, did=f"Checking back on {plain_day(action['until'])}", was=was,
+                             park={"until": action["until"], "at": time.time()})
+        if kind == "record":
+            change_record({"name": name, "record_change": [{"field": action["field"], "to": action["to"]}]})
+            return keep_step(slug, did=f"Asked to change {action['field']} to {action['to']}")
+        if kind == "done":
+            wrong_item({"name": name, "wrong": action["text"], "how": "done"})
+            return keep_step(slug, did=f"Done: {action['text']}")
+        if kind in ("item", "ask") and offer.get("bot"):
+            words = action.get("ask") or f"Get this ready for me to approve: {action['text']}"
+            nudge({"project": name, "bot": offer["bot"], "text": words})
+            # Under way, so it isn't offered again or prepared a second time.
+            item = next((a for a in (project.get("brief") or {}).get("actions") or [] if a["text"] == action.get("text")), None)
+            return keep_step(slug, did=f"Asked {bot_name(offer['bot'], homes()[offer['bot']])}: {offer['text']}",
+                             passed=(key, "", False), prepared=prepare_key(slug, item) if item else None)
+        raise VoiceError("That one is answered further down the page.")
+
+
+def keep_step(slug: str, did: str = "", was: dict | None = None, passed: tuple | None = None, undo: dict | None = None,
+              prepared: str | None = None, **park) -> None:
+    now = time.time()
+    with projects_lock:
+        store = load_projects()
+        project = store["projects"].get(slug)
+        if not project:
+            return
+        if undo is not None:
+            project["stepped"] = project["stepped"][:-1]
+            park = {"park": undo.get("parked")}
+        if "park" in park:
+            project["parked"] = park["park"]
+            if not park["park"]:
+                project.pop("parked")
+                # Looked at after all, so there's no wait left to take back.
+                if undo is None and (project.get("stepped") or [{}])[-1].get("wait"):
+                    project["stepped"].pop()
+        if did:
+            project["stepped"] = ((project.get("stepped") or []) + [{"text": clipped(did, 200), "at": now,
+                                                                     **({"was": was} if was else {}),
+                                                                     **({"wait": True} if park.get("park") else {})}])[-10:]
+        if passed:
+            key, text, stop = passed
+            kept = {k: v for k, v in (project.get("passed") or {}).items() if now - float(v["at"]) < STEP_PASSED_STOP * 86400}
+            project["passed"] = {**kept, key: {"at": now, "text": text, "stop": stop}}
+        if prepared:
+            project.setdefault("prepared", {})[prepared] = now
+        write_json(PROJECTS, store)
 
 
 # ---- Drafts: what the owner can approve right on a project's page. For each thing still open on their side that an
@@ -7881,6 +8259,8 @@ def effective_state(project: dict, at: float, store: dict) -> str:
     days = area["quiet_days"] if area else 0
     if area and area_quiet_by(area) == "record" and (due := project_due(project, area)):
         at = max(at, datetime.datetime.strptime(due["date"], "%Y-%m-%d").timestamp() + 86400)
+    if (until := (project.get("parked") or {}).get("until")):
+        at = max(at, datetime.datetime.strptime(until, "%Y-%m-%d").timestamp() + 86400)
     if state == "active" and days and at and time.time() - at > days * 86400:
         return "quiet"
     return state
@@ -14471,6 +14851,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.guarded(lambda: (answer_question(fields), subject_view(str(fields.get("name") or "")))[1])
             if isinstance(fields.get("draft"), dict):
                 return self.guarded(lambda: (answer_draft(fields), subject_view(str(fields.get("name") or "")))[1])
+            if isinstance(fields.get("step"), dict):
+                return self.guarded(lambda: (act_step(fields), subject_view(str(fields.get("name") or "")))[1])
             if isinstance(fields.get("log"), dict):
                 return self.guarded(lambda: (log_number(fields), subject_view(str(fields.get("name") or "")))[1])
             if fields.get("update"):
