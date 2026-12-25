@@ -51,6 +51,7 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 from hermit_decisions import DecisionStore, day_of
+import hermit_screen
 try:
     import yaml
 except ImportError:
@@ -150,7 +151,7 @@ SIGNALS_STATE = STATE / "signals.json"
 # Switches the plugin enforces on the Mac. Anything else the app sends is ignored.
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
-KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser",
+KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen",
                      "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
 # Switches that are on until someone turns them off.
 ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
@@ -13780,6 +13781,20 @@ def browser_allowed(header: str | None) -> bool:
     return authorized(header) and device_for(token) is not None
 
 
+def screen_refusal(header: str | None) -> str | None:
+    """Why this caller can't see or use the computer's screen, or None when it can. The whole computer is behind
+    this, so it takes the switch (off until turned on) and a device's own key, as the terminal does."""
+    if not browser_allowed(header):
+        return "The computer's screen needs this device's own key."
+    if not integration_on("macScreen"):
+        return "Turn on Computer screen in Settings, under Integrations."
+    return None
+
+
+def screen_state() -> dict:
+    return {"on": integration_on("macScreen"), **hermit_screen.status()}
+
+
 PROXY_BODY = 8_000_000
 PROXY_HEADERS = ("Content-Type", "Accept", "Idempotency-Key")
 
@@ -14168,6 +14183,31 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, integrations_view())
+        if url.path == "/screen":
+            # What's allowed, readable with the switch off, so Settings can say what the computer still needs.
+            if not browser_allowed(header):
+                return self.json(401, {"error": "The computer's screen needs this device's own key."})
+            return self.json(200, screen_state())
+        if url.path == "/screen/frame":
+            if (refusal := screen_refusal(header)):
+                return self.json(401, {"error": refusal})
+            try:
+                after = int((query.get("after") or ["0"])[0] or 0)
+                limit = int((query.get("size") or ["0"])[0] or hermit_screen.SIZES[-1])
+                seq, frame, (width, height) = hermit_screen.view(limit).next_frame(after)
+            except (hermit_screen.ScreenError, ValueError) as error:
+                return self.json(503, {"error": str(error) or "The computer's screen can't be shown"})
+            if seq <= after or not frame:
+                return self.reply(204)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(frame)))
+            self.send_header("X-Frame-Seq", str(seq))
+            self.send_header("X-Frame-Size", f"{width}x{height}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(frame)
+            return
         if url.path in ("/browser/tabs", "/browser/frame"):
             if not browser_allowed(header):
                 return self.json(401, {"error": "The bot browser needs this device's own key."})
@@ -14793,6 +14833,18 @@ class Handler(BaseHTTPRequestHandler):
             except VoiceError as error:  # written for people
                 return self.json(409, {"error": {"message": str(error)}})
             return self.json(200, value)
+        if path in ("/screen/input", "/screen/ask"):
+            if (refusal := screen_refusal(header)):
+                return self.json(401, {"error": refusal})
+            fields = json.loads(self.body(65536) or b"{}")
+            try:
+                if path == "/screen/ask":
+                    hermit_screen.ask()
+                    return self.json(200, screen_state())
+                hermit_screen.act(fields if isinstance(fields, dict) else {})
+            except (hermit_screen.ScreenError, ValueError, TypeError) as error:
+                return self.json(503, {"error": str(error) or "The computer didn't take that"})
+            return self.json(200, {"ok": True})
         if path in ("/browser/open", "/browser/input", "/browser/fill", "/browser/signin"):
             if not browser_allowed(header):
                 return self.json(401, {"error": "The bot browser needs this device's own key."})
