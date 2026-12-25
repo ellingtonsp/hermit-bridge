@@ -12906,6 +12906,9 @@ def udp_loop() -> None:
             session_id = event.get("session")
             if not session_id:
                 continue
+            if event.get("type") == "browser_tab":
+                note_browser_tab(event)
+                continue
             watched = publish(session_id, event)
             if event.get("type") == "tool":
                 live_tool(session_id, event.get("tool"))
@@ -13048,11 +13051,42 @@ def browser_openers() -> dict[str, str]:
     return {}
 
 
+# Which bot is on which tab, as each bot's own browser session says after a step (the plugin's `browser_tab`).
+# Chrome has no notion of it. A bot's session is on one tab at a time, so its newest word replaces its last.
+browser_owners: dict[str, dict] = {}
+browser_owners_lock = threading.Lock()
+# Hermes's browser tool marks the tab a bot holds with this at the start of its title.
+BOT_TAB_MARK = "\U0001F434 "
+
+
+def note_browser_tab(event: dict) -> None:
+    profile, tab, session = str(event.get("profile") or ""), str(event.get("tab") or ""), str(event.get("session") or "")
+    if not (PROFILE_NAME.fullmatch(profile) and re.fullmatch(r"[0-9A-Za-z-]{8,64}", tab) and session):
+        return
+    with browser_owners_lock:
+        for other in [key for key, held in browser_owners.items() if held["session"] == session and key != tab]:
+            browser_owners.pop(other)
+        browser_owners[tab] = {"bot": profile, "session": session, "at": time.time()}
+
+
 def browser_tabs() -> list[dict]:
+    """The tabs, each with the tab that opened it and the bot that's on it, when either is known. `held` is a
+    tab some bot's browser session holds, by the tool's own mark, whichever bot it is."""
     openers = browser_openers()
-    return [{"id": tab["id"], "title": tab.get("title") or "", "url": tab.get("url") or "",
-             **({"opener": openers[tab["id"]]} if tab["id"] in openers else {})}
-            for tab in browser_json("/json/list") or [] if tab.get("type") == "page"]
+    pages = [tab for tab in browser_json("/json/list") or [] if tab.get("type") == "page"]
+    with browser_owners_lock:
+        for gone in set(browser_owners) - {tab["id"] for tab in pages}:
+            browser_owners.pop(gone)
+        owners = {tab: held["bot"] for tab, held in browser_owners.items()}
+    tabs = []
+    for tab in pages:
+        title = tab.get("title") or ""
+        held = title.startswith(BOT_TAB_MARK)
+        tabs.append({"id": tab["id"], "title": title.removeprefix(BOT_TAB_MARK), "url": tab.get("url") or "",
+                     **({"opener": openers[tab["id"]]} if tab["id"] in openers else {}),
+                     **({"bot": owners[tab["id"]]} if tab["id"] in owners else {}),
+                     **({"held": True} if held or tab["id"] in owners else {})})
+    return tabs
 
 
 def browser_bots() -> list[str]:

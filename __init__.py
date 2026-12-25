@@ -5,6 +5,7 @@ so cards survive reloads. The tool itself does nothing external: an action's ``m
 back to the agent as an ordinary user turn, and only then does the agent act.
 """
 from contextlib import closing
+import contextvars
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import re
 import sqlite3
 from datetime import date, datetime, timedelta
 import socket
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -1686,6 +1688,60 @@ def on_pre_tool_call(tool_name=None, args=None, session_id=None, **_kwargs):
     return None
 
 
+# ---- Which tab a bot is on. Nothing in Chrome says which bot holds a tab, so after each browser step the bot's
+# own browser session is asked, and the answer goes to the bridge. The app shows that tab beside the chat.
+
+BROWSER_TOOL = "browser_exec"
+TAB_PROBE = 'print("HERMIT_TAB " + str(current_tab()["targetId"]))'
+TAB_REPLY = re.compile(r"HERMIT_TAB ([0-9A-Za-z-]{8,64})")
+_tab_probes: set = set()
+_tab_probes_lock = threading.Lock()
+
+
+def _profile_name(home: Path) -> str:
+    return home.name if home.parent.name == "profiles" else "default"
+
+
+def _ask_tab(session: str, task_id) -> str:
+    """The tab this bot's browser session is on, asked of the session itself: one line of the browser tool's
+    own code, on the route the bot's step just took. Empty when it can't say."""
+    from tools.browser_use_cli import browser_exec
+    found = TAB_REPLY.search(str(browser_exec(code=TAB_PROBE, session=session, timeout_s=15, task_id=task_id)))
+    return found.group(1) if found else ""
+
+
+def report_tab(session_id: str, profile: str, session: str, task_id, ask=None) -> None:
+    key = (session_id, session)
+    with _tab_probes_lock:
+        # One at a time for a session: a bot stepping fast is asked again on its next step anyway.
+        if key in _tab_probes:
+            return
+        _tab_probes.add(key)
+    try:
+        if (tab := (ask or _ask_tab)(session, task_id)):
+            _emit(type="browser_tab", session=session_id, profile=profile, tab=tab)
+    except Exception:
+        pass  # Not knowing the tab costs a guess in the app, never the bot's turn.
+    finally:
+        with _tab_probes_lock:
+            _tab_probes.discard(key)
+
+
+def on_post_tool_call(tool_name=None, args=None, session_id=None, task_id=None, error_type=None, **_kwargs):
+    """After a browser step on the bot browser, says which tab the bot is on. Off the turn's own thread, so
+    the bot never waits for it."""
+    args = args if isinstance(args, dict) else {}
+    # `local` is the bot's own machine-side browser, which isn't the one the owner watches.
+    if tool_name != BROWSER_TOOL or not session_id or error_type or args.get("local") or not on_bot_browser():
+        return None
+    session = str(args.get("session") or "")
+    # The copied context carries which bot's turn this is, as Hermes scopes a profile by it.
+    context = contextvars.copy_context()
+    threading.Thread(target=context.run, args=(report_tab, session_id, _profile_name(_bot_home()), session, task_id),
+                     daemon=True).start()
+    return None
+
+
 ROUTINE = re.compile(r'^\[Cronjob "([^"]+)"')
 
 
@@ -2337,6 +2393,7 @@ def register(ctx):
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_llm_call", on_post_llm_call)
     ctx.register_hook("pre_tool_call", on_pre_tool_call)
+    ctx.register_hook("post_tool_call", on_post_tool_call)
     ctx.register_hook("on_stream_delta", on_stream_delta)
     ctx.register_hook("on_stream_end", on_stream_end)
     ctx.register_tool(name=TOOL_NAME, toolset=TOOLSET, schema=SCHEMA, handler=handle,
