@@ -67,7 +67,7 @@ Up to 24 per card. Use the fewest that tell the story, usually two to four.
 Tints are green, red, orange, yellow, blue, purple and gray. A metric's arrow is green going up and red
 going down, unless you set its `tint`: give spend, burn, errors and overdue counts a red or green tint
 that says whether the change is good. `symbol` is an SF Symbol name, such as `calendar` or
-`exclamationmark.circle`. `bot` is a bot's profile name, such as `chief-of-staff`, and shows that bot's face
+`exclamationmark.circle`. `bot` is a bot's profile name, such as `sales`, and shows that bot's face
 in place of the symbol; the symbol shows if the face can't. In a design, `"bot": "{{profile}}"` works inside
 an `each` repeat.
 

@@ -13055,6 +13055,21 @@ def browser_tabs() -> list[dict]:
             for tab in browser_json("/json/list") or [] if tab.get("type") == "page"]
 
 
+def browser_bots() -> list[str]:
+    """The bots that browse with the bot browser: those whose `browser.cdp_url` is its port. The app shows the
+    browser beside a chat only for these, since any other bot's pages are in a Chrome the owner can't see here."""
+    found = []
+    for name, home in homes().items():
+        try:
+            browser = read_yaml(home / "config.yaml").get("browser")
+            address = urllib.parse.urlsplit(str((browser or {}).get("cdp_url") or "") if isinstance(browser, dict) else "")
+            if address.port == BOT_BROWSER_PORT and address.hostname in ("127.0.0.1", "localhost"):
+                found.append(name)
+        except Exception:  # One bot's unreadable settings don't hide the rest.
+            continue
+    return found
+
+
 def browser_open(url: str) -> dict:
     if not re.match(r"https?://", url):
         raise BrowserError("Only web addresses can be opened")
@@ -14124,7 +14139,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(401, {"error": "The bot browser needs this device's own key."})
             try:
                 if url.path == "/browser/tabs":
-                    return self.json(200, {"tabs": browser_tabs()})
+                    return self.json(200, {"tabs": browser_tabs(), "bots": browser_bots()})
                 after = int((query.get("after") or ["0"])[0] or 0)
                 seq, frame, (width, height) = browser_view((query.get("tab") or [""])[0]).next_frame(after)
             except (BrowserError, ValueError) as error:
