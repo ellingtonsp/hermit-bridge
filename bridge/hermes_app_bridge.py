@@ -13791,8 +13791,27 @@ def screen_refusal(header: str | None) -> str | None:
     return None
 
 
+SCREEN_SETTLE = 30.0
+STARTED = time.monotonic()
+
+
+def under_launchd() -> bool:
+    """Whether launchd runs this bridge and so starts it again when it stops."""
+    return os.getenv("XPC_SERVICE_NAME") == LABEL_BRIDGE
+
+
 def screen_state() -> dict:
-    return {"on": integration_on("macScreen"), **hermit_screen.status()}
+    """The switch and macOS's two permissions. Screen Recording allowed since the bridge started shows only in
+    a new one, so a bridge launchd keeps running stops here and comes back with it. `restart` then tells the
+    app it's on its way; a bridge run by hand says so and waits for a person. Not in its first half minute, so
+    a wrong answer can't make it stop over and over."""
+    state = {"on": integration_on("macScreen"), **hermit_screen.status()}
+    if state.get("restart") and under_launchd() and time.monotonic() - STARTED > SCREEN_SETTLE:
+        print("screen: recording allowed since start, restarting to pick it up", flush=True)
+        timer = threading.Timer(0.5, os._exit, [0])
+        timer.daemon = True
+        timer.start()
+    return state
 
 
 PROXY_BODY = 8_000_000

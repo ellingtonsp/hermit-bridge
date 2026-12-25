@@ -97,14 +97,39 @@ def _open():
     return cg, cf, io, ax
 
 
+FRESH_CHECK = ("import ctypes, ctypes.util; cg = ctypes.CDLL(ctypes.util.find_library('CoreGraphics')); "
+               "cg.CGPreflightScreenCaptureAccess.restype = ctypes.c_bool; print(int(cg.CGPreflightScreenCaptureAccess()))")
+FRESH_FOR = 3.0
+fresh_seen = (0.0, False)
+
+
+def fresh_capture() -> bool:
+    """Whether a program started now would have Screen Recording. macOS tells a running program only what was
+    true when it started, so a yes given since then shows in a new one and not in this one."""
+    global fresh_seen
+    at, answer = fresh_seen
+    if time.monotonic() - at < FRESH_FOR:
+        return answer
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", FRESH_CHECK], capture_output=True, text=True, timeout=5)
+        answer = done.stdout.strip() == "1"
+    except (OSError, subprocess.SubprocessError):
+        answer = False
+    fresh_seen = (time.monotonic(), answer)
+    return answer
+
+
 def status() -> dict:
     """What this computer can do for the view: `supported` is a Mac, `capture` and `control` are macOS's two
-    permissions for the program running the bridge."""
+    permissions for the program running the bridge. `restart` says Screen Recording was allowed after this
+    program started, so it shows only once the bridge has started again."""
     found = libraries()
     if not found:
-        return {"supported": False, "capture": False, "control": False}
+        return {"supported": False, "capture": False, "control": False, "restart": False}
     cg, _, _, ax = found
-    return {"supported": True, "capture": bool(cg.CGPreflightScreenCaptureAccess()), "control": bool(ax.AXIsProcessTrusted())}
+    capture = bool(cg.CGPreflightScreenCaptureAccess())
+    return {"supported": True, "capture": capture, "control": bool(ax.AXIsProcessTrusted()),
+            "restart": not capture and fresh_capture()}
 
 
 def ask() -> dict:
