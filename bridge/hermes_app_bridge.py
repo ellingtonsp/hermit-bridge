@@ -955,11 +955,14 @@ def live_phrase(tool: str | None) -> str:
 
 
 def live_state(phase: str, status: str, detail: str | None = None, prompt: str | None = None,
-               generation: int | None = None, options: list[dict] | None = None, icon: str | None = None) -> dict:
+               generation: int | None = None, options: list[dict] | None = None, icon: str | None = None,
+               trail: list[str] | None = None) -> dict:
     """Matches BotActivityAttributes.ContentState in the app."""
     state = {"phase": phase, "status": status}
     if icon:
         state["icon"] = icon
+    if trail:
+        state["trail"] = trail
     if detail:
         state["detail"] = detail
     if prompt:
@@ -1010,7 +1013,18 @@ def live_send(entry: dict, payload: dict, priority: int) -> None:
 
 
 def live_post(entry: dict, payload: dict, priority: int) -> None:
-    threading.Thread(target=live_send, args=(entry, payload, priority), daemon=True).start()
+    """To every device showing this activity. A phone and an iPad can both have it up."""
+    for target in list((entry.get("targets") or {}).values()) or [entry]:
+        threading.Thread(target=live_send, args=(target, payload, priority), daemon=True).start()
+
+
+LIVE_TRAIL = 5
+
+
+def live_working(entry: dict) -> dict:
+    """The step it's on, with the icons of the steps before it."""
+    return live_state("working", entry.get("status") or "Working on it", icon=entry.get("icon"),
+                      trail=entry.get("trail"))
 
 
 def live_tool(session_id: str, tool: str | None) -> None:
@@ -1018,24 +1032,35 @@ def live_tool(session_id: str, tool: str | None) -> None:
     status = live_phrase(tool)
     with live_lock:
         entry = live.get(session_id)
-        if not entry or entry.get("waiting") or entry.get("status") == status \
+        if not entry:
+            return
+        if entry.get("status") != status:
+            # The trail keeps every step, including ones too quick to send by themselves.
+            if entry.get("icon"):
+                entry["trail"] = ([i for i in entry.get("trail", []) if i != entry["icon"]] + [entry["icon"]])[-LIVE_TRAIL:]
+            entry.update(status=status, icon=live_icon(tool))
+        if entry.get("shown") == status or entry.get("waiting") or not entry.get("targets", entry.get("token")) \
                 or time.time() - entry.get("sent", 0) < LIVE_UPDATE_SECONDS:
             return
-        icon = live_icon(tool)
-        entry.update(status=status, icon=icon, sent=time.time())
-    live_post(entry, live_payload(live_state("working", status, icon=icon)), 5)
+        entry.update(shown=status, sent=time.time())
+        state = live_working(entry)
+    live_post(entry, live_payload(state), 5)
 
 
 def live_needs(session_id: str, payload: dict, generation: int | None) -> None:
+    """An approval carries what Allow and Deny on the activity need. A question needs typing, so it has neither."""
+    detail = str(payload.get("description") or payload.get("question") or "")[:120]
+    private = about_private(detail, session_id)
+    answerable = "description" in payload and generation is not None and detail and not private
+    state = live_state("needs", "Needs your OK", "" if private else detail,
+                       prompt=payload.get("prompt_id") if answerable else None,
+                       generation=generation if answerable else None)
     with live_lock:
         entry = live.get(session_id)
         if not entry:
             return
-        entry["waiting"] = True
-    detail = str(payload.get("description") or payload.get("question") or "")[:120]
-    if about_private(detail, session_id):
-        detail = ""
-    live_post(entry, live_payload(live_state("needs", "Needs your OK", detail)), 10)
+        entry["waiting"] = state
+    live_post(entry, live_payload(state), 10)
 
 
 def live_settled(session_id: str) -> None:
@@ -1043,7 +1068,8 @@ def live_settled(session_id: str) -> None:
         entry = live.get(session_id)
         if not entry or not entry.pop("waiting", None):
             return
-    live_post(entry, live_payload(live_state("working", entry.get("status") or "Working on it", icon=entry.get("icon"))), 10)
+        state = live_working(entry)
+    live_post(entry, live_payload(state), 10)
 
 
 def live_resume(session_id: str) -> None:
@@ -1053,15 +1079,58 @@ def live_resume(session_id: str) -> None:
         if not entry or not entry.pop("waiting", None):
             return
         entry.update(status="Thinking", icon="brain")
-    live_post(entry, live_payload(live_state("working", "Thinking", icon="brain")), 10)
+        state = live_working(entry)
+    live_post(entry, live_payload(state), 10)
 
 
 def live_finish(session_id: str, reply: str | None) -> None:
-    """A Live Activity only tracks progress, so it ends with the turn. Decisions arrive as notifications."""
+    """A Live Activity only tracks progress, so it ends with the turn. The reply arrives as a notification."""
     with live_lock:
         entry = live.pop(session_id, None)
     if entry:
         live_post(entry, live_payload(live_state("done", "Done"), end=True), 10)
+
+
+# A turn begun away from the open app: a reply typed on a notification, an answer from the Lock Screen, a
+# shortcut. iOS lets an app start a Live Activity only while it's open, so here the Mac starts it by push.
+LIVE_START_SECONDS = 3
+APPLE_EPOCH = 978307200  # ActivityKit reads a date as seconds since 2001
+
+
+def live_start_payload(profile: str, session_id: str, name: str, state: dict) -> dict:
+    now = int(time.time())
+    return {"aps": {"timestamp": now, "event": "start", "content-state": state,
+                    "attributes-type": "BotActivityAttributes",
+                    # No color: the phone knows the bot's own.
+                    "attributes": {"profile": profile, "session": session_id, "botName": name, "colorHex": "",
+                                   "started": now - APPLE_EPOCH},
+                    "alert": {"title": name, "body": state["status"]}}}
+
+
+def live_begin(session_id: str) -> None:
+    """Starts the activity on each device that asked for it, unless the app got there first.
+
+    The entry is kept without anywhere to send, so steps and a wait are remembered until the phone sends
+    back the started activity's own token."""
+    time.sleep(LIVE_START_SECONDS)
+    owner = session_owner(session_id)
+    if not owner or owner[1] != "Bot Chat" or on_screen(session_id):
+        return
+    profile = owner[0]
+    devices = [d for d in load_devices() if d.get("live_token") and not is_muted(d, profile)]
+    with live_lock:
+        if session_id in live or not devices:
+            return
+        step = steps.get(session_id) or {}
+        entry = live[session_id] = {"profile": profile, "targets": {}, "sent": time.time(),
+                                    "status": live_phrase(step["tool"]) if step else "Thinking",
+                                    "icon": live_icon(step.get("tool"))}
+        state = live_working(entry)
+    name = bot_info(profile, homes()[profile])["title"] or profile.replace("-", " ").title()
+    payload = live_start_payload(profile, session_id, name, state)
+    for device in devices:
+        live_post({"token": device["live_token"], "sandbox": device.get("sandbox"), "topic": device.get("topic")},
+                  payload, 10)
 
 
 def approval_push(session_id: str, payload: dict, generation: int | None) -> dict:
@@ -8532,7 +8601,10 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
     with lock:
         current = watchers.get(session_id)
     pending = list(current.pending.values()) if current else []
-    needs = [{"kind": "approval", "title": str(p.get("description") or p.get("question") or "")[:120]}
+    # An approval carries what Allow and Deny on a widget need. A question has to be typed, so it doesn't.
+    needs = [{"kind": "approval", "title": str(p.get("description") or p.get("question") or "")[:120],
+              **({"prompt": p["prompt_id"], "generation": current.generation}
+                 if "description" in p and p.get("prompt_id") and isinstance(current.generation, int) else {})}
              for p in pending] + needs
     working = (current is not None and current.running) or time.time() - activity.get(session_id, 0) < WORKING_SECONDS
     item = {"session": session_id, "unread": unread, "working": working, "needs": needs, "upcoming": upcoming}
@@ -12921,6 +12993,7 @@ def udp_loop() -> None:
                 steps.pop(session_id, None)
             if event.get("type") == "app_turn":
                 live_resume(session_id)
+                threading.Thread(target=live_begin, args=(session_id,), daemon=True).start()
             if event.get("type") == "turn":
                 threading.Thread(target=live_finish, args=(session_id, event.get("reply")), daemon=True).start()
                 activity.pop(session_id, None)
@@ -14581,9 +14654,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(401, {"error": "unauthorized"})
         if not session_id or not re.fullmatch(r"[0-9a-f]{32,400}", token):
             return self.json(400, {"error": "invalid token"})
+        target = {"token": token, "sandbox": bool(fields.get("sandbox")), "topic": push_topic(fields.get("topic"), "")}
         with live_lock:
-            live[session_id] = {"token": token, "sandbox": bool(fields.get("sandbox")), "profile": profile,
-                                    "topic": push_topic(fields.get("topic"), "")}
+            entry = live.get(session_id)
+            # One the Mac started is already keeping its steps, and a second device adds itself to it.
+            caught_up = entry is not None and "targets" in entry
+            if not caught_up:
+                entry = live[session_id] = {"profile": profile, "targets": {}}
+            entry["targets"][token] = target
+            state = (entry.get("waiting") or live_working(entry)) if caught_up else None
+        if state:
+            live_send(target, live_payload(state), 10)
+        elif fields.get("started") and session_id not in activity:
+            # Started by push for a turn that was over before the phone answered: nothing would ever end it.
+            with live_lock:
+                live.pop(session_id, None)
+            live_send(target, live_payload(live_state("done", "Done"), end=True), 10)
         self.json(200, {"ok": True})
 
     def mail_send(self, header) -> None:
@@ -15410,11 +15496,14 @@ class Handler(BaseHTTPRequestHandler):
         # Calls: the token PushKit gave this install, whether bots may ring it, and routines that always do.
         voip_token = str(body.get("voip_token") or "")
         ringing = [str(name)[:200] for name in (body.get("ringing_routines") or [])][:200]
+        # What starts a Live Activity on this install by push. Absent when Live Activities are off there.
+        live_token = str(body.get("live_token") or "")
         entry = {"token": token, "sandbox": bool(body.get("sandbox")), "muted": muted,
                  "topic": push_topic(body.get("topic"), ""),
                  "muted_routines": muted_routines, "muted_until": muted_until,
                  "rings": bool(body.get("rings")), "ringing_routines": ringing,
                  **({"voip_token": voip_token} if re.fullmatch(r"[0-9a-f]{32,200}", voip_token) else {}),
+                 **({"live_token": live_token} if re.fullmatch(r"[0-9a-f]{32,400}", live_token) else {}),
                  **({"push_key": push_key} if re.fullmatch(r"[A-Za-z0-9+/]{43}=", push_key) else {})}
         with devices_lock:
             save_devices([d for d in load_devices() if not same_install(d, entry)] + [entry])
