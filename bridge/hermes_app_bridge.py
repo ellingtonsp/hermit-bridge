@@ -51,7 +51,9 @@ from urllib.parse import parse_qs, urlparse
 
 import jwt
 from hermit_decisions import DecisionStore, day_of
+import concurrent.futures
 import hermit_screen
+import hermit_vault
 try:
     import yaml
 except ImportError:
@@ -151,10 +153,11 @@ SIGNALS_STATE = STATE / "signals.json"
 # Switches the plugin enforces on the Mac. Anything else the app sends is ignored.
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
-KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen",
+KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen", "browserLogins",
                      "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
 # Switches that are on until someone turns them off.
-ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep")
+ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep",
+                 "browserLogins")
 # Works for anyone. Rules for your own workspaces go in links.json.
 BASE_LINK_RULES = [{"pattern": r"\b([\w.-]+/[\w.-]+)#(\d+)\b", "url": "https://github.com/$1/issues/$2"}]
 WORKING_SECONDS = 180
@@ -13459,6 +13462,87 @@ def browser_sign_in(fields: dict) -> None:
     browser_view(site_tab(fields)["id"]).sign_in(username, password)
 
 
+# Saved logins, from the password manager Hermes itself uses. The owner picks one on the phone and the bridge
+# fills it: the password goes from the manager into the page and never to the phone, the chat or a bot.
+def vault_bot(profile: str | None) -> hermit_vault.Bot:
+    """The bot whose vault is asked: the one named, else the first one Hermes has."""
+    known = homes()
+    home = known.get(str(profile or "")) or next(iter(known.values()), HOME)
+    return hermit_vault.Bot(home, hermes_python(), HOME / "hermes-agent", speech_env())
+
+
+def logins_refusal(header: str | None) -> str | None:
+    if not browser_allowed(header):
+        return "The bot browser needs this device's own key."
+    if not integration_on("browserLogins"):
+        return "Turn on Saved logins in Settings, under Integrations."
+    return None
+
+
+def browser_logins(tab_id: str, profile: str | None, site: str = "") -> dict:
+    """The saved logins that fit the page a tab is on, by name, and a plain reason when there are none. A card
+    that names no tab asks by its site."""
+    tab = next((t for t in browser_tabs() if t["id"] == tab_id), None) if tab_id else None
+    site = web_origin(tab["url"]) if tab else ("" if tab_id else web_origin(site))
+    if not site:
+        raise BrowserError("That page isn't open any more")
+    host = urllib.parse.urlsplit(site).hostname or site
+    found = hermit_vault.logins(vault_bot(profile))
+    fits = hermit_vault.matching(found, site)
+    note = None
+    if not fits:
+        if found.get("locked") and not found.get("sources"):
+            # No service account for this bot, or a manager waiting for its master password.
+            note = f"{found['locked'][0]} isn't open to this bot on the {'Mac' if IS_MAC else 'server'}"
+        elif not found.get("sources"):
+            note = "Hermes has no password manager set up"
+        else:
+            note = f"No login for {host} in what your bots can see in {' or '.join(found['sources'])}"
+    return {"site": site, "logins": fits, "note": note}
+
+
+def browser_login(fields: dict) -> None:
+    """Fills a saved login, or its one-time code, into a tab only while it's on one of the login's own sites."""
+    tab = site_tab(fields)
+    site, handle = web_origin(tab["url"]), str(fields.get("id") or "")[:200]
+    if not handle:
+        raise BrowserError("Nothing to enter")
+    bot = vault_bot(fields.get("profile"))
+    try:
+        claim = claim_native_decision(fields, "browser")
+    except ValueError as error:
+        raise BrowserError(str(error)) from None
+    try:
+        if fields.get("code") is True:
+            browser_view(tab["id"]).fill(hermit_vault.code(bot, handle, site), enter=True)
+        else:
+            username, password = hermit_vault.secret(bot, handle, site)
+            if not password:
+                raise BrowserError("That login has no password saved")
+            browser_view(tab["id"]).sign_in(username, password)
+    except hermit_vault.VaultError as error:
+        finish_native_decision(claim, False, "Nothing was entered")
+        raise BrowserError(str(error)) from None
+    except Exception:
+        finish_native_decision(claim, False, "Check whether the browser entry was submitted")
+        raise
+    finish_native_decision(claim, True, "Entered")
+
+
+def vault_status() -> dict:
+    """For Settings: which bots have a password manager, how many logins each can see, and in which vaults."""
+    def one(item: tuple[str, pathlib.Path]) -> dict:
+        profile, home = item
+        try:
+            found = hermit_vault.summary(hermit_vault.Bot(home, hermes_python(), HOME / "hermes-agent", speech_env()))
+        except hermit_vault.VaultError:
+            return {"profile": profile, "sources": [], "locked": [], "vaults": [], "logins": 0, "failed": True}
+        return {"profile": profile, "sources": found.get("sources", []), "locked": found.get("locked", []),
+                "vaults": found.get("vaults", []), "logins": int(found.get("logins") or 0)}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        return {"on": integration_on("browserLogins"), "bots": list(pool.map(one, homes().items()))}
+
+
 # Keeping the bot browser running while it's on: Chromium in the sandbox container, and its DevTools port
 # forwarded to 127.0.0.1 here over `docker exec`, one connection at a time, the way Hermes reaches a sandbox
 # browser. Bots reach it through `browser.cdp_url`; the live view through the same port.
@@ -14202,6 +14286,16 @@ class Handler(BaseHTTPRequestHandler):
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, integrations_view())
+        if url.path in ("/browser/logins", "/browser/vault"):
+            if (refusal := logins_refusal(header)) and not (url.path == "/browser/vault" and browser_allowed(header)):
+                return self.json(401 if "own key" in refusal else 409, {"error": refusal})
+            try:
+                if url.path == "/browser/vault":
+                    return self.json(200, vault_status())
+                return self.json(200, browser_logins((query.get("tab") or [""])[0], (query.get("profile") or [""])[0],
+                                                          (query.get("site") or [""])[0]))
+            except (BrowserError, hermit_vault.VaultError, TimeoutError, subprocess.SubprocessError) as error:
+                return self.json(503, {"error": str(error) or "The saved logins couldn't be read"})
         if url.path == "/screen":
             # What's allowed, readable with the switch off, so Settings can say what the computer still needs.
             if not browser_allowed(header):
@@ -14864,11 +14958,16 @@ class Handler(BaseHTTPRequestHandler):
             except (hermit_screen.ScreenError, ValueError, TypeError) as error:
                 return self.json(503, {"error": str(error) or "The computer didn't take that"})
             return self.json(200, {"ok": True})
-        if path in ("/browser/open", "/browser/input", "/browser/fill", "/browser/signin"):
+        if path in ("/browser/open", "/browser/input", "/browser/fill", "/browser/signin", "/browser/login"):
             if not browser_allowed(header):
                 return self.json(401, {"error": "The bot browser needs this device's own key."})
             fields = json.loads(self.body(65536) or b"{}")
             try:
+                if path == "/browser/login":
+                    if (refusal := logins_refusal(header)):
+                        return self.json(409, {"error": refusal})
+                    browser_login(fields)
+                    return self.json(200, {"ok": True})
                 if path == "/browser/open":
                     return self.json(200, browser_open(str(fields.get("url") or "")))
                 if path == "/browser/fill":
