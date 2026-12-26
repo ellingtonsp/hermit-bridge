@@ -999,6 +999,17 @@ def live_app(profile: str | None, tool: str | None) -> str | None:
     return connector_sites(home).get(parts[1])
 
 
+def page_site(tool: str | None, detail: str | None) -> str | None:
+    """The site of the page a step opens or reads, from the address in what the tool was given. The app has
+    the same rule (`ActivityIcon.pageSite`)."""
+    name = (tool or "").lower()
+    if not (name.startswith("browser_") or "web_extract" in name):
+        return None
+    found = re.search(r"https?://([A-Za-z0-9.-]+)", detail or "")
+    host = found.group(1).lower().strip(".") if found else ""
+    return host if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host) and not re.fullmatch(r"[0-9.]+", host) else None
+
+
 def live_phrase(tool: str | None) -> str:
     name = (tool or "").lower()
     return next((text for keys, text in LIVE_PHRASES if any(key in name for key in keys)), "Working on it")
@@ -1084,7 +1095,7 @@ def live_mark(entry: dict) -> str | None:
     return f"app:{entry['app']}" if entry.get("app") else entry.get("icon")
 
 
-def live_tool(session_id: str, tool: str | None) -> None:
+def live_tool(session_id: str, tool: str | None, detail: str | None = None) -> None:
     """Apple limits how often these can update, so unchanged or rapid steps are skipped."""
     status = live_phrase(tool)
     with live_lock:
@@ -1092,6 +1103,9 @@ def live_tool(session_id: str, tool: str | None) -> None:
         if not entry:
             return
         app = live_app(entry.get("profile"), tool)
+        if not app and (tool or "").lower().startswith(("browser_", "web_extract")):
+            # A click or a scroll names no address, so it keeps the page the bot last opened.
+            app = entry["page"] = page_site(tool, detail) or entry.get("page")
         if entry.get("status") != status or entry.get("app") != app:
             # The trail keeps every step, including ones too quick to send by themselves.
             if mark := live_mark(entry):
@@ -1183,7 +1197,7 @@ def live_begin(session_id: str) -> None:
         step = steps.get(session_id) or {}
         entry = live[session_id] = {"profile": profile, "targets": {}, "sent": time.time(),
                                     "status": live_phrase(step["tool"]) if step else "Thinking",
-                                    "icon": live_icon(step.get("tool")), "app": live_app(profile, step.get("tool"))}
+                                    "icon": live_icon(step.get("tool")), "app": live_app(profile, step.get("tool")) or page_site(step.get("tool"), step.get("detail"))}
         state = live_working(entry)
     name = bot_info(profile, homes()[profile])["title"] or profile.replace("-", " ").title()
     payload = live_start_payload(profile, session_id, name, state)
@@ -13046,7 +13060,7 @@ def udp_loop() -> None:
                 continue
             watched = publish(session_id, event)
             if event.get("type") == "tool":
-                live_tool(session_id, event.get("tool"))
+                live_tool(session_id, event.get("tool"), str(event.get("detail") or ""))
                 steps[session_id] = {"tool": str(event.get("tool") or "")[:80], "detail": str(event.get("detail") or "")[:240]}
             if event.get("type") in ("turn", "app_turn"):
                 steps.pop(session_id, None)
