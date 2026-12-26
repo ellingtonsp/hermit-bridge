@@ -949,6 +949,56 @@ def live_icon(tool: str | None) -> str:
     return next((icon for keys, icon in LIVE_ICONS if any(key in name for key in keys)), "gearshape")
 
 
+SITE_PREFIXES = {"mcp", "api", "www", "app"}
+
+
+def site_host(url: object) -> str | None:
+    """The site a connector belongs to, whose icon stands for it: mcp.notion.com is notion.com."""
+    try:
+        host = urllib.parse.urlparse(str(url or "")).hostname or ""
+    except ValueError:
+        return None
+    labels = host.lower().split(".")
+    while len(labels) > 2 and labels[0] in SITE_PREFIXES:
+        labels = labels[1:]
+    host = ".".join(labels)
+    return host if re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", host) and not re.fullmatch(r"[0-9.]+", host) else None
+
+
+@functools.lru_cache(maxsize=256)
+def read_connector_sites(path: pathlib.Path, _changed: int, _size: int) -> tuple[tuple[str, str], ...]:
+    try:
+        servers = read_yaml(path).get("mcp_servers")
+    except (OSError, yaml.YAMLError):
+        servers = None
+    found = []
+    for name, value in (servers.items() if isinstance(servers, dict) else []):
+        host = site_host(value.get("url")) if isinstance(value, dict) and value.get("enabled") is not False else None
+        if host:
+            # Keyed the way Hermes spells the connector inside a tool's name.
+            found.append((re.sub(r"[^A-Za-z0-9_]", "_", str(name)).lower(), host))
+    return tuple(found)
+
+
+def connector_sites(home: pathlib.Path) -> dict[str, str]:
+    """Each of a bot's connectors that lives at a web address, with its site. One run on the Mac has none."""
+    path = home / "config.yaml"
+    try:
+        stat = path.stat()
+    except OSError:
+        return {}
+    return dict(read_connector_sites(path, stat.st_mtime_ns, stat.st_size))
+
+
+def live_app(profile: str | None, tool: str | None) -> str | None:
+    """The site of the connector a step calls, from mcp__<connector>__<tool>. The app has the same rule."""
+    parts = (tool or "").lower().split("__")
+    home = homes().get(profile or "")
+    if len(parts) < 3 or parts[0] != "mcp" or not home:
+        return None
+    return connector_sites(home).get(parts[1])
+
+
 def live_phrase(tool: str | None) -> str:
     name = (tool or "").lower()
     return next((text for keys, text in LIVE_PHRASES if any(key in name for key in keys)), "Working on it")
@@ -956,11 +1006,13 @@ def live_phrase(tool: str | None) -> str:
 
 def live_state(phase: str, status: str, detail: str | None = None, prompt: str | None = None,
                generation: int | None = None, options: list[dict] | None = None, icon: str | None = None,
-               trail: list[str] | None = None) -> dict:
+               trail: list[str] | None = None, app: str | None = None) -> dict:
     """Matches BotActivityAttributes.ContentState in the app."""
     state = {"phase": phase, "status": status}
     if icon:
         state["icon"] = icon
+    if app:
+        state["app"] = app
     if trail:
         state["trail"] = trail
     if detail:
@@ -1024,7 +1076,12 @@ LIVE_TRAIL = 5
 def live_working(entry: dict) -> dict:
     """The step it's on, with the icons of the steps before it."""
     return live_state("working", entry.get("status") or "Working on it", icon=entry.get("icon"),
-                      trail=entry.get("trail"))
+                      trail=entry.get("trail"), app=entry.get("app"))
+
+
+def live_mark(entry: dict) -> str | None:
+    """A step as the trail keeps it: its connector's site as app:<site>, or its icon."""
+    return f"app:{entry['app']}" if entry.get("app") else entry.get("icon")
 
 
 def live_tool(session_id: str, tool: str | None) -> None:
@@ -1034,15 +1091,17 @@ def live_tool(session_id: str, tool: str | None) -> None:
         entry = live.get(session_id)
         if not entry:
             return
-        if entry.get("status") != status:
+        app = live_app(entry.get("profile"), tool)
+        if entry.get("status") != status or entry.get("app") != app:
             # The trail keeps every step, including ones too quick to send by themselves.
-            if entry.get("icon"):
-                entry["trail"] = ([i for i in entry.get("trail", []) if i != entry["icon"]] + [entry["icon"]])[-LIVE_TRAIL:]
-            entry.update(status=status, icon=live_icon(tool))
-        if entry.get("shown") == status or entry.get("waiting") or not entry.get("targets", entry.get("token")) \
+            if mark := live_mark(entry):
+                entry["trail"] = ([i for i in entry.get("trail", []) if i != mark] + [mark])[-LIVE_TRAIL:]
+            entry.update(status=status, icon=live_icon(tool), app=app)
+        shown = (status, app)
+        if entry.get("shown") == shown or entry.get("waiting") or not entry.get("targets", entry.get("token")) \
                 or time.time() - entry.get("sent", 0) < LIVE_UPDATE_SECONDS:
             return
-        entry.update(shown=status, sent=time.time())
+        entry.update(shown=shown, sent=time.time())
         state = live_working(entry)
     live_post(entry, live_payload(state), 5)
 
@@ -1078,7 +1137,7 @@ def live_resume(session_id: str) -> None:
         entry = live.get(session_id)
         if not entry or not entry.pop("waiting", None):
             return
-        entry.update(status="Thinking", icon="brain")
+        entry.update(status="Thinking", icon="brain", app=None)
         state = live_working(entry)
     live_post(entry, live_payload(state), 10)
 
@@ -1124,7 +1183,7 @@ def live_begin(session_id: str) -> None:
         step = steps.get(session_id) or {}
         entry = live[session_id] = {"profile": profile, "targets": {}, "sent": time.time(),
                                     "status": live_phrase(step["tool"]) if step else "Thinking",
-                                    "icon": live_icon(step.get("tool"))}
+                                    "icon": live_icon(step.get("tool")), "app": live_app(profile, step.get("tool"))}
         state = live_working(entry)
     name = bot_info(profile, homes()[profile])["title"] or profile.replace("-", " ").title()
     payload = live_start_payload(profile, session_id, name, state)
@@ -14188,6 +14247,10 @@ class Handler(BaseHTTPRequestHandler):
             if profile not in homes() or not authorized(header, profile):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, {"routines": tidy_routines().get(profile, [])})
+        if url.path == "/connectors/sites":
+            # For the icons of the connectors a bot calls, so every bot this key opens comes at once.
+            return self.json(200, {"sites": {profile: sites for profile, home in homes().items()
+                                             if authorized(header, profile) and (sites := connector_sites(home))}})
         if url.path in ("/connectors", "/connectors/poll", "/connectors/catalog"):
             profile = (query.get("profile") or [""])[0]
             if profile not in homes() or not authorized(header, profile):
