@@ -5281,6 +5281,7 @@ def shape_project(fields: dict) -> None:
                 project.pop("stage", None)
         # What the owner sets is theirs, so a bot asks before changing it.
         project["filled"] = {k: v for k, v in (project.get("filled") or {}).items() if k not in fields}
+        had = {k for k in PROJECT_DESIGN if project.get(k)} | set(project.get("cleared") or [])
         if isinstance(fields.get("card"), str) and ":" in fields["card"]:
             # A pulse item made into a project: that card is its first.
             cards = load_card_projects()
@@ -5298,6 +5299,8 @@ def shape_project(fields: dict) -> None:
                 project["dashboard"] = fields["dashboard"]
             else:
                 project.pop("dashboard", None)
+        # Taking something off is a choice too. What was never there is only blank.
+        project["cleared"] = sorted(k for k in had if not project.get(k) and (k in fields or k in (project.get("cleared") or [])))
         if isinstance(fields.get("private"), bool):
             project["private"] = fields["private"]
         if "type" in fields:
@@ -7934,13 +7937,28 @@ def suggestion_id(kind: str, *parts) -> str:
     return hashlib.sha256("|".join([kind, *(subject_slug(p) for p in parts)]).encode()).hexdigest()[:12]
 
 
+def works_in(by: str, area: dict | None) -> bool:
+    """Whether the owner put a bot in an area, or has it read the records there."""
+    return bool(area and by) and by in [*(area.get("bots") or []), area.get("record_bot")]
+
+
+def may_fill(by: str, project: dict, area: dict | None) -> bool:
+    """Whether a bot may set a project's blanks by itself: one that works in its area, or that brought it. With no
+    area any bot may, unless it's private. The plugin's `_knows` says the same of reading a private one."""
+    if works_in(by, area) or by in [project.get("by"), *(project.get("bots") or []), *(t["bot"] for t in project_talk(project))]:
+        return True
+    return not area and not is_private(project)
+
+
 def set_raising(store: dict, request: dict, by: str) -> None:
     """A bot rewrites what's worth raising in an area, when its owner asked it to. The words only guide what briefs
-    list, so nothing they say lets a bot act by itself."""
+    list, so nothing they say lets a bot act by itself. A bot that doesn't work there only suggests it."""
     slug = area_of(request.get("area"), store)
     if not slug or not isinstance(request.get("raising"), str):
         return
     was = store["areas"][slug]
+    if not works_in(by, was):
+        return take_change(store, {"raising": request["raising"]}, by, "area", slug)
     # However many times bots change it, Undo goes back to the owner's own words.
     own = was["raising_by"]["was"] if was["raising_by"] else was["raising"]
     now = clean_area({**was, "raising": request["raising"], "raising_by": {"bot": by, "at": time.time(), "was": own}})
@@ -7978,7 +7996,29 @@ def area_design(raw: dict, area: dict | None = None) -> dict:
         named = {re.sub(r"[-_]", "", c["kind"]): c["kind"] for c in all_connectors()}
         given["apps"] = [k for a in given["apps"] if (k := a if a in SOURCE_KINDS else named.get(re.sub(r"[-_]", "", str(a))))]
     now, new = clean_area(area or {}), clean_area(given)
-    return {k: new[k] for k in given if new[k] != now[k]}
+    design = {k: new[k] for k in given if new[k] != now[k]}
+    if "stages" in design and "finished" not in given and now["finished"] \
+            and (renamed := renamed_stages(now["stages"], new["stages"], now["finished"])):
+        # The old name stays beside the new one, for projects still at it.
+        design["finished"] = stage_list(now["finished"] + renamed)[:AREA_FINISHED]
+    return design
+
+
+def renamed_stages(was: list[str], now: list[str], finished: list[str]) -> list[str]:
+    """What the finished stages are called in a new list of stages: the one new name that has the old one's words in
+    it, or else the new name in its place when nothing was added or taken away."""
+    kept, over = set(map(stage_key, was)) & set(map(stage_key, now)), set(map(stage_key, finished))
+    fresh, found = [s for s in now if stage_key(s) not in kept], []
+    for index, stage in enumerate(was):
+        if stage_key(stage) in kept or stage_key(stage) not in over:
+            continue
+        words = set(re.findall(r"\w+", stage_key(stage)))
+        alike = [s for s in fresh if words and words <= set(re.findall(r"\w+", stage_key(s)))]
+        if len(alike) == 1:
+            found.append(alike[0])
+        elif not alike and len(was) == len(now) and now[index] in fresh:
+            found.append(now[index])
+    return found
 
 
 def project_design(raw: dict, project: dict | None = None, area: dict | None = None) -> dict:
@@ -8001,6 +8041,15 @@ def fill_project(project: dict, design: dict, by: str) -> None:
         project.update(design)
         project["filled"] = {**(project.get("filled") or {}), **dict.fromkeys(design, by)}
         project["changed"] = time.time()
+
+
+def shown_id(found: dict, store: dict) -> str:
+    """A suggestion's id with a mark of what its card says, so a yes counts only for what was on screen. A bot can send
+    a new version under the same name while the owner reads the last one."""
+    if not found.get("design") and found["kind"] != "area":
+        return found["id"]
+    says = [found.get(k) for k in ("name", "by", "about", "apps", "area", "for_area")] + [design_lines(found, store)]
+    return found["id"] + "." + hashlib.sha256(json.dumps(says, sort_keys=True).encode()).hexdigest()[:8]
 
 
 def design_lines(found: dict, store: dict) -> list[dict]:
@@ -8030,13 +8079,15 @@ def design_lines(found: dict, store: dict) -> list[dict]:
 
 def take_change(store: dict, raw: dict, by: str, kind: str, slug: str) -> None:
     """A bot's design for an area or project that's there. A project's blanks, and what a bot filled in, are set at
-    once. Anything the owner set, and anything about an area, waits for their yes."""
+    once by a bot that may. Anything the owner set or took off, and anything about an area, waits for their yes."""
     there = store["areas" if kind == "area" else "projects"][slug]
     if kind == "area":
         design = area_design(raw, there)
     else:
-        design = project_design(raw, there, store["areas"].get(there.get("area") or ""))
-        own = {k: v for k, v in design.items() if there.get(k) and k not in (there.get("filled") or {})}
+        area = store["areas"].get(there.get("area") or "")
+        design = project_design(raw, there, area)
+        own = design if not may_fill(by, there, area) else {
+            k: v for k, v in design.items() if k in (there.get("cleared") or []) or there.get(k) and k not in (there.get("filled") or {})}
         fill_project(there, {k: v for k, v in design.items() if k not in own}, by)
         design = own
     if not design:
@@ -8482,7 +8533,7 @@ def read_chats_about(slug: str, bots: list[str], ask) -> None:
             project["talk"] = talk
         if not project.get("outcome") and isinstance(answer.get("outcome"), str):
             project["outcome"] = clipped(" ".join(answer["outcome"].split()), 240)
-        if not project.get("due") and (day := record_date(answer.get("due"))):
+        if not project.get("due") and "due" not in (project.get("cleared") or []) and (day := record_date(answer.get("due"))):
             project["due"] = {"date": day}
         # As when it's found by itself: a subject whose cards are all about this becomes another name for it.
         chosen, every = (collections.Counter(c["subject"] for c in some) for some in (mine, cards.values()))
@@ -8872,6 +8923,8 @@ def area_suggestions(store: dict, unkept: dict) -> list[dict]:
         if seen.get("area"):
             entry["area"] = seen["area"]
         listed.append(entry)
+    kept = {x["id"]: x for x in store["suggestions"]}
+    listed = [{**x, "id": shown_id(kept[x["id"]], store)} if x["id"] in kept else x for x in listed]
     return sorted(listed, key=lambda x: -float(x.get("at") or 0))[:SUGGESTIONS_KEPT]
 
 
@@ -8988,13 +9041,15 @@ def agree_design(slug: str, design: dict) -> None:
                 design = {k: v for k, v in design.items() if k != "stage"}  # they put it where a record keeps the stage
             project.update(design)
             project["filled"] = {k: v for k, v in (project.get("filled") or {}).items() if k not in design}
+            project["cleared"] = [k for k in project.get("cleared") or [] if k not in design]
             project["changed"] = time.time()
             write_json(PROJECTS, store)
 
 
 def answer_suggestion(fields: dict) -> None:
     """Yes or no to a proposal. Yes may come with a new name, or another project to merge into."""
-    key = str(fields.get("suggestion") or "")
+    shown = str(fields.get("suggestion") or "")
+    key = shown.split(".")[0]
     with projects_lock:
         store = load_projects()
     # Building the page takes seconds, so only a subject bots keep naming, which isn't stored, is looked up there.
@@ -9002,6 +9057,8 @@ def answer_suggestion(fields: dict) -> None:
         or next((x for x in projects_view().get("suggestions") or [] if x["id"] == key), None)
     if not found:
         raise VoiceError("That suggestion has already been answered.")
+    if fields.get("answer") == "accept" and any(x["id"] == key for x in store["suggestions"]) and shown != shown_id(found, store):
+        raise VoiceError("This changed after it was shown. Pull down to see how it is now.")
     # An app from before designs doesn't show them, so nothing unseen is agreed to there.
     design = found["design"] if isinstance(found.get("design"), dict) and fields.get("design") is True else {}
     if found.get("changes") and fields.get("answer") == "accept":

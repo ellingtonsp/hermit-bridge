@@ -90,8 +90,8 @@ A page is only as good as what it can read. Every number and date on it must be 
 
 ## What happens
 
-- **Blank parts**, and parts a bot set, are filled in at once.
-- **What the user set** changes only when they say yes. So does a new project, unless its area lets bots add them.
+- **Blank parts**, and parts a bot set, are filled in at once when you work in the project's area. Otherwise they wait for a yes.
+- **What the user set, or took off,** changes only when they say yes. So does a new project, unless its area lets bots add them.
 - If they turn it down, leave it. Don't send the same thing in other words.
 
 Two projects that are the same thing: use `propose` with `merge`. One that's finished: `propose` with `archive`.
