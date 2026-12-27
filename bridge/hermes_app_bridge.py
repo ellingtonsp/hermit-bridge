@@ -3997,8 +3997,9 @@ def settled_elsewhere() -> set[str]:
     return settled_cache["keys"]
 
 
-def settled_how(home: pathlib.Path, row_id: str) -> dict | None:
-    return (read_state(SETTLED).get("cards") or {}).get(f"{home}:{row_id}")
+def settled_how(home: pathlib.Path, row_id: str, cards: dict | None = None) -> dict | None:
+    """How a card was settled elsewhere. Going through many, the saved `cards` are read once and passed in."""
+    return ((read_state(SETTLED).get("cards") or {}) if cards is None else cards).get(f"{home}:{row_id}")
 
 
 def gmail_ref(card: dict) -> tuple[str, str] | None:
@@ -4387,11 +4388,11 @@ def due_said_by(record: dict) -> dict:
     return {"due": record["due"], "held": record["held"]} if record.get("due") else {}
 
 
-def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False) -> list[dict]:
+def durable_needs(home: pathlib.Path, session_id: str, fresh: bool = False, store: DecisionStore | None = None) -> list[dict]:
     if not (home / "hermit/decisions.sqlite3").exists():
         return []
     needs = []
-    for record in DecisionStore(home).list(session_id, "open"):
+    for record in (store or DecisionStore(home)).list(session_id, "open"):
         if not record["managed"]:
             continue
         card = record["card"]
@@ -4438,11 +4439,19 @@ def tell_due() -> int:
 
 def session_cards(home: pathlib.Path, session_id: str, read_at: float,
                   closed: set[str] | None = None) -> tuple[int, list[dict]]:
-    """Unread replies and unanswered cards, `held` on those that wait for their day. Durable decisions are independent of transcript retention;
+    """Unread replies and unanswered cards, `held` on those that wait for their day."""
+    # Every open app asks this every few seconds for each chat, so its decisions are read over one connection.
+    with DecisionStore(home).keep() as decisions:
+        return read_session_cards(home, session_id, read_at, closed or set(), decisions)
+
+
+def read_session_cards(home: pathlib.Path, session_id: str, read_at: float, closed: set[str],
+                       decisions: DecisionStore) -> tuple[int, list[dict]]:
+    """Durable decisions are independent of transcript retention;
     legacy cards keep answer inference and their seven-day policy. `closed` contains app closures."""
     database = home / "state.db"
     if not database.exists():
-        return 0, durable_needs(home, session_id)
+        return 0, durable_needs(home, session_id, store=decisions)
     silent = tuple(SILENT_REPLIES)
     marks = ",".join("?" * len(silent))
     try:
@@ -4456,15 +4465,9 @@ def session_cards(home: pathlib.Path, session_id: str, read_at: float,
                 f"order by timestamp desc, id desc limit {NEEDS_WINDOW}",
                 (session_id, time.time() - NEEDS_DAYS * 86400)).fetchall()
     except sqlite3.Error:
-        return 0, durable_needs(home, session_id)
-    closed = closed or set()
-    decisions = DecisionStore(home)
+        return 0, durable_needs(home, session_id, store=decisions)
     decisions.sync(home, session_id)
-    for ref in closed:
-        try:
-            decisions.close(session_id, ref, "dismissed", "Not needed")
-        except ValueError:
-            pass  # Unknown legacy row, already settled, or an older revision.
+    decisions.dismiss(session_id, closed)
     closed = closed | set(decisions.answers(session_id))
     cards, said = [], set()
     # Sends from a card's own button the app reported after it, by kind, not yet matched to their card.
@@ -4547,7 +4550,7 @@ def session_cards(home: pathlib.Path, session_id: str, read_at: float,
             else:
                 visible.append({**need, **due_said_by(record)})
     # New decisions are independent of transcript age and survive absent/compacted tool rows.
-    visible.extend(durable_needs(home, session_id, fresh=not said and replies_since <= 1))
+    visible.extend(durable_needs(home, session_id, fresh=not said and replies_since <= 1, store=decisions))
     return unread, visible
 
 
@@ -4600,43 +4603,76 @@ def card_key(profile: str, row_id) -> str:
     return f"{profile}:{row_id}"
 
 
-def recent_cards(since: float):
+# Each bot's card messages as last read, with the state its chats were in then. Finding them means going through
+# all of a bot's messages, and most bots have said nothing since the last page.
+card_rows_kept: dict[pathlib.Path, tuple[tuple, float, list[tuple]]] = {}
+CARD_ROWS = 3000
+
+
+def chats_state(database: pathlib.Path) -> tuple:
+    """What changes whenever a bot's chats do: its database and the log SQLite writes to first."""
+    found = []
+    for path in (database, database.with_name(database.name + "-wal")):
+        try:
+            stat = path.stat()
+            found.append((stat.st_ino, stat.st_size, stat.st_mtime_ns))
+        except OSError:
+            found.append(None)
+    return tuple(found)
+
+
+def card_rows(database: pathlib.Path, since: float) -> list[tuple]:
+    """A bot's card messages after `since`, newest first: (id, session, content, time)."""
+    state = chats_state(database)  # before reading, so a message that lands meanwhile is read next time
+    kept = card_rows_kept.get(database)
+    if not (kept and kept[0] == state and kept[1] <= since):
+        with read_only(database) as connection:
+            rows = connection.execute(
+                "select id, session_id, content, timestamp from messages where tool_name in ('hermes_card', 'hermit_browser_help') "
+                f"and timestamp>? order by timestamp desc limit {CARD_ROWS}", (since,)).fetchall()
+        kept = card_rows_kept[database] = (state, since, rows)
+    return [row for row in kept[2] if row[3] > since]
+
+
+def recent_cards(since: float) -> list[tuple]:
     """Every card in any bot's chats since `since`, newest first: (profile, session, message id, card, time).
     A card updated in place, or written again when a chat was compacted, comes once."""
+    found = []
     for profile, home in homes().items():
-        seen = set()
-        if (home / "hermit/decisions.sqlite3").exists():
-            for record in DecisionStore(home).managed_cards(since):
-                seen.add((record["session"], record["id"]))
-                yield profile, record["session"], record["token"], record["card"], record["created"]
-        database = home / "state.db"
-        if not database.exists():
-            continue
+        with DecisionStore(home).keep() as store:
+            found += bot_cards(profile, home, since, store)
+    return found
+
+
+def bot_cards(profile: str, home: pathlib.Path, since: float, store: DecisionStore) -> list[tuple]:
+    seen, found, database = set(), [], home / "state.db"
+    if (home / "hermit/decisions.sqlite3").exists():
+        for record in store.managed_cards(since):
+            seen.add((record["session"], record["id"]))
+            found.append((profile, record["session"], record["token"], record["card"], record["created"]))
+    try:
+        rows = card_rows(database, since) if database.exists() else []
+    except sqlite3.Error:
+        return found
+    for row_id, session_id, content, stamp in rows:
         try:
-            with read_only(database) as connection:
-                rows = connection.execute(
-                    "select id, session_id, content, timestamp from messages where tool_name in ('hermes_card', 'hermit_browser_help') "
-                    "and timestamp>? order by timestamp desc limit 3000", (since,)).fetchall()
-        except sqlite3.Error:
+            card = (json.loads(content or "{}") or {}).get("card") or {}
+        except ValueError:
             continue
-        for row_id, session_id, content, stamp in rows:
+        if not isinstance(card, dict):
+            continue
+        same = (session_id, card.get("id") or json.dumps(card, sort_keys=True))
+        if same in seen:
+            continue
+        seen.add(same)
+        if card.get("decision"):
             try:
-                card = (json.loads(content or "{}") or {}).get("card") or {}
+                record = store.get(session_id, str(card.get("id")))
+                card, row_id, stamp = record["card"], record["token"], record["created"]
             except ValueError:
                 continue
-            if not isinstance(card, dict):
-                continue
-            same = (session_id, card.get("id") or json.dumps(card, sort_keys=True))
-            if same in seen:
-                continue
-            seen.add(same)
-            if card.get("decision"):
-                try:
-                    record = DecisionStore(home).get(session_id, str(card.get("id")))
-                    card, row_id, stamp = record["card"], record["token"], record["created"]
-                except ValueError:
-                    continue
-            yield profile, session_id, str(row_id), card, float(stamp or 0)
+        found.append((profile, session_id, str(row_id), card, float(stamp or 0)))
+    return found
 
 
 def subject_cards(since: float):
@@ -4871,13 +4907,14 @@ def project_entries(names: set[str], rows: list[tuple] | None = None, waiting: d
     """The cards that name a project, by any of its names, with whether each waits on the owner or was settled.
     Going through several projects, the cards are read once and passed in, with what's known to wait."""
     state, waiting, entries = load_inbox(), {} if waiting is None else waiting, []
+    known, settled = homes(), read_state(SETTLED).get("cards") or {}
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400) if rows is None else rows:
         if subject_slug(card.get("subject")) not in names:
             continue
         entries.append({"profile": profile, "session": session_id, "message": row_id, "card": card, "at": stamp,
                         "waiting": row_id in session_waiting(waiting, profile, session_id, state),
                         "held": waiting.get((profile, session_id, "held"), {}).get(row_id),
-                        "settled": settled_how(homes()[profile], row_id) if profile in homes() else None})
+                        "settled": settled_how(known[profile], row_id, settled) if profile in known else None})
     return entries
 
 
@@ -5119,15 +5156,16 @@ def kanban_tasks(names: set[str]) -> list[dict]:
              "at": float(row[5] or 0)} for row in rows if subject_slug(row[4]) in names]
 
 
-def projects_view() -> dict:
+def projects_view(waiting: dict | None = None) -> dict:
     """Every project: the ones kept here, and the subjects bots named in the last 60 days, with how many
-    cards, what waits on the owner, which bots and open Kanban tasks."""
+    cards, what waits on the owner, which bots and open Kanban tasks. `waiting` keeps what each chat waits for, for
+    a page that goes on to ask again."""
     if not integration_on("subjects"):
         return {"projects": []}
     take_source_requests()
     store = load_projects()
     found: dict[str, dict] = {}
-    state, waiting = load_inbox(), {}
+    state, waiting = load_inbox(), {} if waiting is None else waiting
     sorted_areas = load_card_projects()["areas"]
     for profile, session_id, row_id, card, stamp in subject_cards(time.time() - SUBJECT_DAYS * 86400):
         slug = project_slug(subject_slug(card.get("subject")), store)
@@ -8611,7 +8649,8 @@ def area_view(name: str) -> dict:
     """One area: its rules, its projects and its pulse."""
     if not integration_on("subjects"):
         return {"area": None}
-    view = projects_view()
+    waiting: dict = {}
+    view = projects_view(waiting)
     store = load_projects()
     slug = area_of(name, store)
     if not slug:
@@ -8620,15 +8659,16 @@ def area_view(name: str) -> dict:
     start_record_read(slug, every=RECORD_PAGE_EVERY)  # rows not read lately are read while the page is open
     start_connector_read(slug, every=RECORD_PAGE_EVERY)
     return {"area": area, "projects": [p for p in view["projects"] if p.get("area") == slug],
-            "waiting": area_waiting(slug, store),
-            "pulse": pulse_items(slug, store), "suggestions": [x for x in view.get("suggestions") or []
+            "waiting": area_waiting(slug, store, waiting),
+            "pulse": pulse_items(slug, store, waiting=waiting), "suggestions": [x for x in view.get("suggestions") or []
                                                                 if x.get("area") == slug]}
 
 
-def area_waiting(area: str, store: dict) -> list[dict]:
+def area_waiting(area: str, store: dict, waiting: dict | None = None) -> list[dict]:
     """Every card waiting on the owner in an area, from its projects and its pulse, newest first, with the
     project each belongs to, so the area page can show them all to swipe through."""
-    saved, state, waiting, found = load_card_projects(), load_inbox(), {}, []
+    saved, state, found = load_card_projects(), load_inbox(), []
+    waiting = {} if waiting is None else waiting
     for profile, session_id, row_id, card, stamp in recent_cards(time.time() - SUBJECT_DAYS * 86400):
         project, where = card_area(profile, row_id, card, saved, store)
         if (store["projects"][project].get("area") if project else where) != area:

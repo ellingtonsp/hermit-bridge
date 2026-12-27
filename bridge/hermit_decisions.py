@@ -13,8 +13,39 @@ import time
 import uuid
 
 TERMINAL = {'answered', 'dismissed', 'superseded', 'expired'}
+DONE = {'dismissed': 'Not needed', 'answered': 'Answered', 'superseded': 'Replaced', 'expired': 'Expired',
+        'working': 'Working', 'uncertain': 'Check result'}
+SETTLED = (*sorted(TERMINAL), 'working')  # nothing left for a dismissal to change
 MORNING = 7  # the hour a card that waited for its day starts asking
 TRANSCRIPT_DAYS = 6  # a card known only from the chat is let go after a week
+
+
+# Raise the version with any change to the tables.
+SCHEMA_VERSION = 1
+SCHEMA = '''
+CREATE TABLE IF NOT EXISTS identity (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS decisions (
+    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+    state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', replacement TEXT,
+    created REAL NOT NULL, updated REAL NOT NULL, managed INTEGER NOT NULL,
+    PRIMARY KEY(session,id));
+CREATE TABLE IF NOT EXISTS revisions (
+    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+    payload TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
+    created REAL NOT NULL, PRIMARY KEY(session,id,revision),
+    UNIQUE(session,id,fingerprint));
+CREATE TABLE IF NOT EXISTS aliases (
+    session TEXT NOT NULL, row_id TEXT NOT NULL, id TEXT NOT NULL,
+    revision INTEGER NOT NULL, PRIMARY KEY(session,row_id));
+CREATE INDEX IF NOT EXISTS aliases_by_card ON aliases(session,id,revision);
+CREATE TABLE IF NOT EXISTS cursors (session TEXT PRIMARY KEY, row_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS claims (session TEXT NOT NULL, id TEXT NOT NULL,
+    revision INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY(session,id,revision));
+CREATE TABLE IF NOT EXISTS moves (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
+    was TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session,id));
+CREATE TABLE IF NOT EXISTS told (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
+    PRIMARY KEY(session,id));
+'''
 
 
 def day_of(value):
@@ -47,46 +78,56 @@ class DecisionStore:
     def __init__(self, home):
         self.path = Path(home) / 'hermit' / 'decisions.sqlite3'
 
-    @contextmanager
-    def db(self):
+        self._kept, self._keeping = None, False
+
+    def _open(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self.path, timeout=10)
-        self.path.chmod(0o600)
-        db.row_factory = sqlite3.Row
         try:
-            db.executescript('''
-                CREATE TABLE IF NOT EXISTS identity (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                CREATE TABLE IF NOT EXISTS decisions (
-                    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
-                    state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', replacement TEXT,
-                    created REAL NOT NULL, updated REAL NOT NULL, managed INTEGER NOT NULL,
-                    PRIMARY KEY(session,id));
-                CREATE TABLE IF NOT EXISTS revisions (
-                    session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
-                    payload TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL,
-                    created REAL NOT NULL, PRIMARY KEY(session,id,revision),
-                    UNIQUE(session,id,fingerprint));
-                CREATE TABLE IF NOT EXISTS aliases (
-                    session TEXT NOT NULL, row_id TEXT NOT NULL, id TEXT NOT NULL,
-                    revision INTEGER NOT NULL, PRIMARY KEY(session,row_id));
-                CREATE TABLE IF NOT EXISTS cursors (session TEXT PRIMARY KEY, row_id INTEGER NOT NULL);
-                CREATE TABLE IF NOT EXISTS claims (session TEXT NOT NULL, id TEXT NOT NULL,
-                    revision INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY(session,id,revision));
-                CREATE TABLE IF NOT EXISTS moves (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
-                    was TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session,id));
-                CREATE TABLE IF NOT EXISTS told (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
-                    PRIMARY KEY(session,id));
-            ''')
-            db.execute('BEGIN IMMEDIATE')
-            db.execute("INSERT OR IGNORE INTO identity VALUES ('namespace', ?)", (uuid.uuid4().hex,))
+            self.path.chmod(0o600)
+            db.row_factory = sqlite3.Row
+            # The file says which tables it has, so they're only made once, not on every look.
+            if db.execute('PRAGMA user_version').fetchone()[0] < SCHEMA_VERSION:
+                db.executescript(SCHEMA)
+                db.execute('BEGIN IMMEDIATE')
+                db.execute("INSERT OR IGNORE INTO identity VALUES ('namespace', ?)", (uuid.uuid4().hex,))
+                db.execute(f'PRAGMA user_version={SCHEMA_VERSION}')
+                db.commit()
             self.namespace = db.execute("SELECT value FROM identity WHERE key='namespace'").fetchone()[0]
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @contextmanager
+    def keep(self):
+        """One connection for everything done inside, each step still a transaction of its own. Opened when first
+        needed. For one thread, on a store nobody else holds."""
+        self._keeping = True
+        try:
+            yield self
+        finally:
+            self._keeping = False
+            kept, self._kept = self._kept, None
+            if kept:
+                kept.close()
+
+    @contextmanager
+    def db(self, write=True):
+        """One transaction. A look (`write=False`) sees one moment and doesn't make a bot that's writing wait its turn."""
+        db = self._kept or self._open()
+        if self._keeping:
+            self._kept = db
+        try:
+            db.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
             yield db
             db.commit()
         except BaseException:
             db.rollback()
             raise
         finally:
-            db.close()
+            if db is not self._kept:
+                db.close()
 
     def token(self, ident, revision, session):
         namespace = hashlib.sha256((self.namespace + "\0" + session).encode()).hexdigest()[:20]
@@ -220,20 +261,30 @@ class DecisionStore:
         with self.db() as db:
             return self._put(db, session, card, stamp, False, row_id)
 
+    def _cursor(self, db, session):
+        row = db.execute('SELECT row_id FROM cursors WHERE session=?', (session,)).fetchone()
+        return row[0] if row else 0
+
     def sync(self, home, session):
         """Incrementally import transcript aliases, including archived rows, without modifying Hermes DB."""
         path = Path(home) / 'state.db'
         if not path.exists():
             return
+        with self.db(write=False) as db:
+            seen = self._cursor(db, session)
+        source = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=2)
+        try:
+            rows = source.execute("SELECT id,content,timestamp FROM messages WHERE session_id=? AND id>? "
+                                  "AND tool_name IN ('hermes_card','hermit_browser_help') ORDER BY id",
+                                  (session, seen)).fetchall()
+        finally:
+            source.close()
+        if not rows:
+            return
         with self.db() as db:
-            cursor = db.execute('SELECT row_id FROM cursors WHERE session=?', (session,)).fetchone()
-            source = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=2)
-            try:
-                rows = source.execute("SELECT id,content,timestamp FROM messages WHERE session_id=? AND id>? "
-                                      "AND tool_name IN ('hermes_card','hermit_browser_help') ORDER BY id",
-                                      (session, cursor[0] if cursor else 0)).fetchall()
-            finally:
-                source.close()
+            # Another look may have brought some of them in meanwhile.
+            seen = self._cursor(db, session)
+            rows = [row for row in rows if row[0] > seen]
             for row_id, content, stamp in rows:
                 try:
                     card = json.loads(content or '{}').get('card')
@@ -246,18 +297,18 @@ class DecisionStore:
                            (session, rows[-1][0]))
 
     def get(self, session, ref):
-        with self.db() as db:
+        with self.db(write=False) as db:
             row = self._resolve(db, session, ref)
             return self._record(db, row)
 
     def managed_cards(self, since):
-        with self.db() as db:
+        with self.db(write=False) as db:
             rows = db.execute("SELECT * FROM decisions WHERE managed=1 AND (updated>? OR state='open') "
                               "ORDER BY updated DESC,id", (since,)).fetchall()
             return [self._record(db, row) for row in rows]
 
     def list(self, session, state=None):
-        with self.db() as db:
+        with self.db(write=False) as db:
             rows = db.execute('SELECT * FROM decisions WHERE session=? ORDER BY updated DESC,id', (session,)).fetchall()
             return [self._record(db, row) for row in rows if state is None or row['state'] == state]
 
@@ -279,6 +330,34 @@ class DecisionStore:
         with self.db() as db:
             self._close(db, self._resolve(db, session, ref), state, reason)
 
+    def dismiss(self, session, refs):
+        """Closes the cards put away in the app, all at once. One that's unknown, already settled, being handled or
+        since revised is left as it is."""
+        refs = set(refs)
+        if not refs:
+            return
+        with self.db(write=False) as db:
+            # From the few cards still open, not from every card ever put away.
+            marks, names = ','.join('?' * len(SETTLED)), set()
+            for row in db.execute(f'SELECT * FROM decisions WHERE session=? AND state NOT IN ({marks})',
+                                  (session, *SETTLED)).fetchall():
+                names |= {row['id'], self.token(row['id'], row['revision'], session)}
+                names |= {alias[0] for alias in db.execute('SELECT row_id FROM aliases WHERE session=? AND id=? AND revision=?',
+                                                           (session, row['id'], row['revision']))}
+            waiting = [ref for ref in refs & names if self._closable(db, session, ref)]
+        if not waiting:
+            return
+        with self.db() as db:
+            for ref in waiting:
+                if self._closable(db, session, ref):
+                    self._close(db, self._resolve(db, session, ref), 'dismissed', 'Not needed')
+
+    def _closable(self, db, session, ref):
+        try:
+            return self._resolve(db, session, ref)['state'] not in SETTLED
+        except ValueError:
+            return False
+
     def supersede(self, session, ref, replacement, reason):
         with self.db() as db:
             old, new = self._resolve(db, session, ref), self._resolve(db, session, replacement)
@@ -287,7 +366,7 @@ class DecisionStore:
             self._close(db, old, 'superseded', reason, self.token(new['id'], new['revision'], session))
 
     def action(self, session, ref, label):
-        with self.db() as db:
+        with self.db(write=False) as db:
             row = self._resolve(db, session, ref)
             if row['state'] not in ('open', 'information'):
                 raise ValueError('This decision is closed')
@@ -298,22 +377,18 @@ class DecisionStore:
             return card, matches[0]
 
     def answers(self, session):
-        with self.db() as db:
+        with self.db(write=False) as db:
             result = {}
-            rows = db.execute('SELECT * FROM decisions WHERE session=?', (session,)).fetchall()
+            marks = ','.join('?' * len(DONE))
+            rows = db.execute('SELECT v.id,v.revision,v.state,d.revision AS latest,d.reason,a.row_id FROM revisions v '
+                              'JOIN decisions d ON d.session=v.session AND d.id=v.id '
+                              'LEFT JOIN aliases a ON a.session=v.session AND a.id=v.id AND a.revision=v.revision '
+                              f'WHERE v.session=? AND v.state IN ({marks})', (session, *DONE)).fetchall()
             for row in rows:
-                versions = db.execute('SELECT revision,state FROM revisions WHERE session=? AND id=?', (session, row['id'])).fetchall()
-                for version in versions:
-                    if version['state'] not in TERMINAL | {'working', 'uncertain'}:
-                        continue
-                    label = (row['reason'] if row['revision'] == version['revision'] else '') or {
-                        'dismissed': 'Not needed', 'answered': 'Answered', 'superseded': 'Replaced', 'expired': 'Expired',
-                        'working': 'Working', 'uncertain': 'Check result'
-                    }[version['state']]
-                    result[self.token(row['id'], version['revision'], session)] = label
-                    for alias in db.execute('SELECT row_id FROM aliases WHERE session=? AND id=? AND revision=?',
-                                            (session, row['id'], version['revision'])):
-                        result[alias[0]] = label
+                label = (row['reason'] if row['latest'] == row['revision'] else '') or DONE[row['state']]
+                result[self.token(row['id'], row['revision'], session)] = label
+                if row['row_id'] is not None:
+                    result[row['row_id']] = label
             return result
 
     def claim(self, session, ref, label, answered=False, kind=None):
