@@ -207,30 +207,35 @@ def confirm(question: str, assume_yes: bool) -> bool:
     return assume_yes or input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
 
 
-def allow_terminal(bridge, ask=input, say=print, tty: bool | None = None) -> int:
-    """The first device allowed the terminal is chosen here, by someone at the keyboard. A device can't
-    allow itself, since a pairing code is all it takes to become one."""
+def allow_device(bridge, what: str = "terminal", ask=input, say=print, tty: bool | None = None) -> int:
+    """The first device allowed the terminal, or the computer, is chosen here, by someone at the keyboard. A
+    device can't allow itself, since a pairing code is all it takes to become one."""
     if not (sys.stdin.isatty() if tty is None else tty):
-        say(f"Run this yourself, in a terminal on this {HERE}: hermes hermit setup --terminal")
+        say(f"Run this yourself, in a terminal on this {HERE}: {bridge.ALLOWANCES[what]}")
         return 1
     devices = sorted(bridge.load_access()["devices"].items(), key=lambda item: -float(item[1].get("seen") or 0))
     if not devices:
         say("No device has a key of its own yet. Pair Hermit first, then run this again.")
         return 1
+    if what == "computer":
+        say(f"The device you choose can see and use this {HERE}'s screen, the bot browser and your saved logins, and")
+        say("choose what Hermit watches.")
     say("Devices paired with Hermit, most recently seen first:")
     for number, (_, entry) in enumerate(devices, 1):
         seen = time.strftime("%d %b %H:%M", time.localtime(float(entry.get("seen") or 0)))
-        allowed = ", terminal allowed" if entry.get("terminal") is True else ""
+        # The terminal reaches everything the computer's allowance covers, so it's said alone.
+        allowed = ", terminal allowed" if entry.get("terminal") is True else ", computer allowed" if entry.get("computer") is True else ""
         say(f"  {number}. {entry.get('name') or 'A device'} (seen {seen}{allowed})")
     try:
-        answer = ask("Allow the terminal on which one? Its number, or Return to leave it: ").strip()
+        answer = ask(f"Allow the {what} on which one? Its number, or Return to leave it: ").strip()
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if not answer.isdigit() or not 1 <= int(answer) <= len(devices):
         say("Nothing changed.")
         return 1
-    name = bridge.allow_terminal_here(devices[int(answer) - 1][0])
-    say(f"{name} may use the terminal, and may allow it on your other devices in Settings, under Devices.")
+    name = bridge.allow_device_here(devices[int(answer) - 1][0], what)
+    say(f"{name} may use the {what}, and may allow it on your other devices in Settings, under Devices.")
+    say("What it opens still has a switch of its own in Settings, under Integrations.")
     return 0
 
 
@@ -383,6 +388,8 @@ def main() -> int:
     parser.add_argument("--no-restart", action="store_true", help="leave restarting the Hermes gateway to you")
     parser.add_argument("--terminal", action="store_true",
                         help="choose the first device allowed the terminal, and change nothing else")
+    parser.add_argument("--computer", action="store_true",
+                        help="choose the first device allowed the screen, bot browser and saved logins, and change nothing else")
     proxy = parser.add_argument_group("pairing through a sign-in proxy, with no code")
     proxy.add_argument("--proxy-allow", action="append", metavar="EMAIL",
                        help="who may pair once your proxy signs them in; repeat it, or use *@your.domain")
@@ -395,9 +402,9 @@ def main() -> int:
                        help="a plain header with the email, such as X-Forwarded-Email; setup makes a secret your proxy adds as well")
     proxy.add_argument("--proxy-off", action="store_true", help="stop pairing through the proxy; codes still work")
     options = parser.parse_args()
-    if options.terminal:
+    if options.terminal or options.computer:
         import hermes_app_bridge as bridge
-        return allow_terminal(bridge)
+        return allow_device(bridge, "terminal" if options.terminal else "computer")
     public_url = options.url.rstrip("/") if options.url else None
     if public_url and not public_url.startswith("https://"):
         print("Your address has to start with https://.")

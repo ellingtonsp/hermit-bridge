@@ -11,6 +11,7 @@ import base64
 import collections
 import contextlib
 import datetime
+import email.errors
 import fcntl
 import glob
 import functools
@@ -33,6 +34,7 @@ import socket
 import ssl
 import sqlite3
 import signal
+import string
 import subprocess
 import tempfile
 import termios
@@ -138,7 +140,7 @@ FILE_HISTORY_KEPT = 5
 LINKS = STATE / "links.json"
 INTEGRATIONS = STATE / "integrations.json"
 # What Hermit may watch on its own, without being asked: each source and each bot's connectors. All off
-# until the owner turns one on, and only a device's own key can turn one on. See WATCH_SOURCES.
+# until the owner turns one on, and only a device allowed the computer can turn one on. See WATCH_SOURCES.
 WATCHING = STATE / "watching.json"
 # Which signed-in Google accounts the bridge may use (mail watch, calendar, meeting prep, invites). A JSON
 # list of addresses. Missing means all of them. Kept in its own file so no other state save can drop it.
@@ -165,7 +167,11 @@ NEEDS_DAYS = 7
 MAX_INBOX_SESSIONS = 100
 MAIL_ACCOUNT_SECONDS = 600
 MAX_MAIL_BODY = 100_000
+# A whole address, for checking one that was typed or drafted.
 EMAIL = re.compile(r"[^@\s,<>]+@[^@\s,<>]+\.[^@\s,<>]+")
+# Addresses inside a header or a sentence. An apostrophe belongs to the name (pat.o'brien@example.com), but one
+# in front of it is a quotation mark. Without the apostrophe a reply to that address was drafted to brien@.
+EMAIL_IN_TEXT = re.compile(r"[\w+][\w.+'-]*@[\w-]+(?:\.[\w-]+)+")
 MAX_PUSH_IMAGE = 2_400
 # Hermes Desktop's own copy when it's installed, so faces match it exactly. A Hermes with no Desktop,
 # as on a server, has none, and the copy kept beside the bridge draws the same faces.
@@ -386,10 +392,10 @@ def new_device(name: str) -> tuple[str, str]:
         state = load_access()
         state["devices"][device] = {"name": clipped(" ".join(str(name or "").split()) or "A device", 60),
                                     "hash": key_hash(token), "made": time.time(), "seen": time.time()}
-        # The oldest go when there are too many, so the list can't grow for ever. A device the terminal is
-        # allowed on never goes this way, and nor does this new one: pairing codes are easy to come by, and
+        # The oldest go when there are too many, so the list can't grow for ever. A device allowed the terminal
+        # or the computer never goes this way, and nor does this new one: pairing codes are easy to come by, and
         # enough new devices used to push the owner's phone out and leave nobody allowed.
-        held = {item for item, entry in state["devices"].items() if entry.get("terminal") is True} | {device}
+        held = {item for item, entry in state["devices"].items() if holds_allowance(entry, "computer")} | {device}
         newest = sorted((item for item in state["devices"].items() if item[0] not in held),
                         key=lambda item: float(item[1].get("seen") or 0), reverse=True)
         kept = {item for item, _ in newest[:max(0, DEVICES_KEPT - len(held))]} | held
@@ -427,56 +433,96 @@ def devices_view(header: str | None) -> dict:
     token = (header or "").removeprefix("Bearer ").strip()
     mine = device_for(token) if token.startswith(DEVICE_PREFIX) else None
     state = load_access()
-    return {"only": state["only"], "terminalApproving": can_approve_terminal(mine), "devices": [
+    return {"only": state["only"], "terminalApproving": can_approve(mine, "terminal"),
+            "computerApproving": can_approve(mine, "computer"), "devices": [
         {"id": device, "name": entry.get("name"), "made": entry.get("made"), "seen": entry.get("seen"), "this": device == mine,
-         "terminal": entry.get("terminal") is True}
+         "terminal": entry.get("terminal") is True, "computer": holds_allowance(entry, "computer")}
         for device, entry in sorted(state["devices"].items(), key=lambda item: -float(item[1].get("seen") or 0))]}
 
 
+# What a device may do only once it's allowed, and the command that allows the first one. "computer" is the
+# screen, the bot browser, saved logins, and turning on what Hermit watches. A shell reaches all of that anyway,
+# so a device allowed the terminal has it too, but not the other way round.
+ALLOWANCES = {"terminal": "hermes hermit setup --terminal", "computer": "hermes hermit setup --computer"}
+
+
+def holds_allowance(entry: dict, what: str) -> bool:
+    return entry.get("terminal") is True or entry.get(what) is True
+
+
+def allowed_devices(what: str) -> set[str]:
+    return {device for device, entry in load_access()["devices"].items() if holds_allowance(entry, what)}
+
+
 def terminal_devices() -> set[str]:
-    return {device for device, entry in load_access()["devices"].items() if entry.get("terminal") is True}
+    return allowed_devices("terminal")
 
 
-TERMINAL_FIRST = "hermes hermit setup --terminal"
-
-
-def can_approve_terminal(device: str | None) -> bool:
-    """A device the terminal is allowed on can allow it on others, and nothing else can. A newly paired
-    device, from a bot's pairing code or a leaked key, never gets a shell on its own. The first used to
+def can_approve(device: str | None, what: str) -> bool:
+    """A device that's allowed something can allow it on others, and nothing else can. A newly paired
+    device, from a bot's pairing code or a leaked key, never gets it on its own. The first used to
     allow itself, which let any device do it whenever none was allowed: before the owner got to it, or once
-    the allowed ones had gone. The first is now chosen at the computer, by `allow_terminal_here`."""
-    return device is not None and device in terminal_devices()
+    the allowed ones had gone. The first is now chosen at the computer, by `allow_device_here`."""
+    return device is not None and device in allowed_devices(what)
 
 
-def allow_terminal_here(device: str) -> str:
+def allow_device_here(device: str, what: str) -> str:
     """Setup's side of it, run by someone at this computer: no device asks, so there's none to check."""
     with access_lock:
         state = load_access()
         if device not in state["devices"]:
             raise KeyError(device)
-        state["devices"][device]["terminal"] = True
+        state["devices"][device][what] = True
         save_access(state)
     name = str(state["devices"][device].get("name") or "A device")
-    print(f"access: terminal allowed for {name!r}, at this {host_word()}", flush=True)
+    print(f"access: {what} allowed for {name!r}, at this {host_word()}", flush=True)
     return name
 
 
-def set_terminal_device(asking: str, device: str, on: bool) -> None:
+def set_allowance(asking: str, device: str, on: bool, what: str) -> None:
     with access_lock:
         state = load_access()
-        allowed = {item for item, entry in state["devices"].items() if entry.get("terminal") is True}
+        allowed = {item for item, entry in state["devices"].items() if holds_allowance(entry, what)}
         if not allowed:
-            raise PermissionError(f"No device may use the terminal yet. On your {host_word()}, run: {TERMINAL_FIRST}")
+            raise PermissionError(allowance_refusal(what))
         if asking not in allowed:
-            raise PermissionError("Allow the terminal from a device it's already allowed on.")
+            raise PermissionError("Allow the terminal from a device it's already allowed on." if what == "terminal"
+                                  else "Allow the computer from a device that already has it.")
         if device not in state["devices"]:
             raise KeyError(device)
         if on:
-            state["devices"][device]["terminal"] = True
+            state["devices"][device][what] = True
         else:
-            state["devices"][device].pop("terminal", None)
+            state["devices"][device].pop(what, None)
         save_access(state)
-    print(f"access: terminal {'allowed' if on else 'taken away'} for {state['devices'][device].get('name')!r}", flush=True)
+    print(f"access: {what} {'allowed' if on else 'taken away'} for {state['devices'][device].get('name')!r}", flush=True)
+
+
+def allowance_refusal(what: str) -> str:
+    """What a device that isn't allowed is told: where to allow it, whether or not another device can."""
+    if what == "terminal":
+        if not terminal_devices():
+            return f"No device may use the terminal yet. On your {host_word()}, run: {ALLOWANCES[what]}"
+        return "Allow the terminal on this device in Settings, under Devices."
+    command = f"On your {host_word()}, run: {ALLOWANCES[what]}"
+    if not allowed_devices(what):
+        return f"This device isn't allowed to use your {host_word()} yet. {command}"
+    return (f"This device isn't allowed to use your {host_word()} yet. Allow it on a device that is, in Settings, under "
+            f"Devices. Or {command[0].lower()}{command[1:]}")
+
+
+def key_device(header: str | None) -> str | None:
+    """The device whose own key made the request, or None for a bot's key or one that isn't known."""
+    token = (header or "").removeprefix("Bearer ").strip()
+    return device_for(token) if token.startswith(DEVICE_PREFIX) and authorized(header) else None
+
+
+def computer_refusal(header: str | None, thing: str) -> str | None:
+    """Why this caller can't have `thing`, or None when its device is allowed the computer."""
+    device = key_device(header)
+    if device is None:
+        return f"{thing} needs this device's own key."
+    return None if device in allowed_devices("computer") else allowance_refusal("computer")
 
 
 def client_locked(client: str, now: float | None = None) -> bool:
@@ -1864,7 +1910,7 @@ def mini_apps(home: pathlib.Path, profile: str | None = None) -> list[dict]:
         icon = str(details.get("icon") or "")
         app = {"name": folder.name, "title": title, "icon": icon if re.fullmatch(r"[a-z0-9.]{1,60}", icon) else None}
         if profile and "server" in details:
-            app["server"] = server_summary(profile, folder.name, server_spec(details))
+            app["server"] = server_summary(profile, folder.name, server_spec(details, folder))
         found.append(app)
     return found[:20]
 
@@ -1914,8 +1960,50 @@ def server_program(name: str) -> str | None:
     return None
 
 
-def server_spec(details: dict) -> dict | None:
-    """What a mini app says its server needs, or None if it doesn't describe one the bridge will run."""
+# What each program can load as code from the app's folder. The rest of the folder is its page and data, which a
+# server writes as it runs, and which must not ask the owner again each time.
+SERVER_CODE = {"python": {".py", ".pyc", ".pth", ".so", ".dylib", ".sh"},
+               "node": {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".node", ".wasm", ".so", ".dylib", ".sh"}}
+code_hashes: dict[str, tuple[tuple, str]] = {}
+
+
+def server_code_hash(folder: pathlib.Path, command: list[str]) -> str:
+    """A hash of the files a server's code is in, by its kind of file or because the command names it. The
+    files are read again only when one has changed, since the bridge looks every ten seconds."""
+    kinds = SERVER_CODE["node" if command[0] == "node" else "python"]
+    named = {os.path.normpath(part) for part in command[1:]}
+    found = []
+    for root, folders, files in os.walk(folder):
+        # Python keeps its compiled copies elsewhere while a server runs, so these are never loaded.
+        folders[:] = [name for name in folders if name != "__pycache__"]
+        for name in files + [name for name in folders if os.path.islink(os.path.join(root, name))]:
+            path = os.path.join(root, name)
+            relative = os.path.relpath(path, folder)
+            link = os.readlink(path) if os.path.islink(path) else ""
+            if link or os.path.splitext(name)[1].lower() in kinds or relative in named or (kinds is SERVER_CODE["node"] and name == "package.json"):
+                try:
+                    about = os.stat(path)
+                    found.append((relative, link, about.st_ino, about.st_size, about.st_mtime_ns, about.st_ctime_ns))
+                except OSError:
+                    found.append((relative, link, 0, 0, 0, 0))
+    seen = tuple(sorted(found))
+    kept = code_hashes.get(str(folder))
+    if kept and kept[0] == seen:
+        return kept[1]
+    total = hashlib.sha256()
+    for relative, link, *_ in seen:
+        path = folder / relative
+        try:
+            data = path.read_bytes() if path.is_file() else b""
+        except OSError:
+            data = b""
+        total.update(json.dumps([relative, link, hashlib.sha256(data).hexdigest()]).encode())
+    code_hashes[str(folder)] = (seen, total.hexdigest())
+    return code_hashes[str(folder)][1]
+
+
+def server_spec(details: dict, folder: pathlib.Path) -> dict | None:
+    """What a mini app in this folder says its server needs, or None if it doesn't describe one the bridge will run."""
     server = details.get("server") if isinstance(details, dict) else None
     command = server.get("command") if isinstance(server, dict) else None
     if not isinstance(command, list) or not 1 <= len(command) <= 12 or not all(isinstance(part, str) and 0 < len(part) <= 300 for part in command):
@@ -1925,8 +2013,9 @@ def server_spec(details: dict) -> dict | None:
     names = server.get("secrets") if isinstance(server.get("secrets"), list) else []
     names = list(dict.fromkeys(str(name) for name in names))[:12]
     spec = {"command": command, "secrets": names}
-    # The owner's OK is for exactly this command and these secrets. Change either and it's asked again.
-    return spec | {"mark": hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()[:16]}
+    # The owner's OK is for exactly this command, these secrets and this code. Change any and it's asked again.
+    approved = spec | {"code": server_code_hash(folder, command)}
+    return spec | {"mark": hashlib.sha256(json.dumps(approved, sort_keys=True).encode()).hexdigest()[:16]}
 
 
 def secret_allowed(name: str) -> bool:
@@ -2008,9 +2097,10 @@ def save_bot_secret(home: pathlib.Path, name: str, value: str) -> None:
 SANDBOX = "/usr/bin/sandbox-exec"
 
 
-def sandbox_profile(folder: pathlib.Path, program: str) -> str:
-    """What a mini app's server may touch on a Mac: its own folder, the internet, and the bridge.
-    Not the owner's files, not Hermes's (every bot's keys are in there), and no other program on this Mac."""
+def sandbox_profile(folder: pathlib.Path, program: str, temp: pathlib.Path) -> str:
+    """What a mini app's server may touch on a Mac: its own folder and temporary folder, the internet, and the
+    bridge. Not the owner's files, not Hermes's (every bot's keys are in there), and no other program on this
+    Mac, whether over the network, a socket file, launchd or Apple Events."""
     def quoted(path) -> str:
         return json.dumps(str(path))
     home = pathlib.Path.home()
@@ -2018,22 +2108,31 @@ def sandbox_profile(folder: pathlib.Path, program: str) -> str:
     readable = [folder, HOME / "hermes-agent", runtime, pathlib.Path(sys.base_prefix)]
     return "\n".join([
         "(version 1)", "(allow default)",
-        f"(deny file-read* (subpath {quoted(home)}))",
-        "(allow file-read* " + " ".join(f"(subpath {quoted(path)})" for path in readable) + ")",
-        f"(allow file-read-metadata (subpath {quoted(home)}))",
+        # Other programs leave files and sockets in the shared temporary folders.
+        f'(deny file-read* (subpath {quoted(home)}) (subpath "/private/tmp") (subpath "/private/var/folders"))',
+        "(allow file-read* " + " ".join(f"(subpath {quoted(path)})" for path in [*readable, temp]) + ")",
+        f'(allow file-read-metadata (subpath {quoted(home)}) (subpath "/private/tmp") (subpath "/private/var/folders"))',
         '(deny file-write* (subpath "/"))',
-        f'(allow file-write* (subpath {quoted(folder)}) (subpath "/private/tmp") (subpath "/private/var/folders") '
+        f'(allow file-write* (subpath {quoted(folder)}) (subpath {quoted(temp)}) '
         '(literal "/dev/null") (literal "/dev/dtracehelper"))',
         '(deny network-outbound (remote ip "localhost:*"))',
         f'(allow network-outbound (remote ip "localhost:{HTTP_PORT}"))',
+        # Socket files lead to other programs, Docker among them. Looking up names needs just the one.
+        "(deny network-outbound (remote unix-socket))",
+        '(allow network-outbound (literal "/private/var/run/mDNSResponder"))',
+        # Work handed to launchd or another app would run outside this sandbox. launchd takes no new job from a
+        # sandboxed program, but would still start and stop the ones it has, so its command is refused too.
+        '(deny process-exec (literal "/bin/launchctl"))',
+        # A macOS that doesn't know one of these would refuse the whole profile, so each is asked for first.
+        *(f"(when (defined? '{name}) (deny {name}))" for name in ("job-creation", "appleevent-send", "lsopen")),
     ])
 
 
-def sandboxed(command: list[str], folder: pathlib.Path) -> list[str]:
+def sandboxed(command: list[str], folder: pathlib.Path, temp: pathlib.Path) -> list[str]:
     """The command wrapped in macOS's sandbox. Elsewhere it runs as it is, as the bot's own commands do."""
     if sys.platform != "darwin" or not os.path.exists(SANDBOX):
         return command
-    return [SANDBOX, "-p", sandbox_profile(folder, command[0]), *command]
+    return [SANDBOX, "-p", sandbox_profile(folder, command[0], temp), *command]
 
 
 def stop_group(pid: int, signal_number: int) -> None:
@@ -2090,7 +2189,7 @@ def server_detail(profile: str, name: str) -> dict:
     details = app_details(home, name)
     if "server" not in details:
         raise FileProblem(404, "That mini app has no server.")
-    spec = server_spec(details)
+    spec = server_spec(details, app_folder(home, name))
     detail = server_summary(profile, name, spec)
     if spec:
         have = bot_secrets(home, spec["secrets"])
@@ -2116,12 +2215,11 @@ def app_folder(home: pathlib.Path, name: str) -> pathlib.Path:
 
 def allow_server(profile: str, name: str, allow: bool, mark: str | None = None) -> dict:
     home = homes()[profile]
-    app_folder(home, name)
-    spec = server_spec(app_details(home, name))
+    spec = server_spec(app_details(home, name), app_folder(home, name))
     if spec is None:
         raise FileProblem(400, "That mini app has no server Hermit can run.")
     if allow and mark != spec["mark"]:
-        # The OK is for the command and secrets that were on screen. If they changed since, it's shown again.
+        # The OK is for the command, secrets and code as they were on screen. If any changed since, it's shown again.
         raise FileProblem(409, "This mini app's server changed while you were looking. Check it again.")
     with servers_lock:
         saved = servers_allowed()
@@ -2140,7 +2238,7 @@ def allow_server(profile: str, name: str, allow: bool, mark: str | None = None) 
 def add_server_secret(profile: str, name: str, fields: dict) -> dict:
     """The owner typing in a secret a mini app asked for. Only a name that app asks for can be saved."""
     home = homes()[profile]
-    spec = server_spec(app_details(home, name))
+    spec = server_spec(app_details(home, name), app_folder(home, name))
     secret = str(fields.get("name") or "")
     if spec is None or secret not in spec["secrets"] or not secret_allowed(secret):
         raise FileProblem(400, "That mini app doesn't ask for a secret by that name.")
@@ -2215,9 +2313,10 @@ def start_server(profile: str, name: str, home: pathlib.Path, spec: dict) -> boo
             note["problem"] = "Its folder isn't where a mini app's should be."
             return False
         port, token = free_port(), secrets.token_urlsafe(32)
+        temp = pathlib.Path(tempfile.mkdtemp(prefix="hermit-app-")).resolve()
         # Nothing of Hermes's or the bridge's own environment goes along: only these, and the named secrets.
         base = {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin", "HOME": str(pathlib.Path.home()), "LANG": "en_US.UTF-8",
-               "TMPDIR": tempfile.gettempdir(), "PYTHONUNBUFFERED": "1", "HOST": "127.0.0.1", "PORT": str(port),
+               "TMPDIR": str(temp), "PYTHONUNBUFFERED": "1", "PYTHONPYCACHEPREFIX": str(temp / "pycache"), "HOST": "127.0.0.1", "PORT": str(port),
                "HERMIT_APP_DIR": str(folder), "HERMIT_STATUS_URL": f"http://127.0.0.1:{HTTP_PORT}/servers/bar",
                "HERMIT_STATUS_TOKEN": token}
         env = secrets_found | base  # the server's own settings always win over a secret of the same name
@@ -2227,15 +2326,16 @@ def start_server(profile: str, name: str, home: pathlib.Path, spec: dict) -> boo
             log.write_bytes(log.read_bytes()[-50_000:])
         try:
             with open(log, "ab") as output:
-                process = subprocess.Popen(sandboxed([program, *spec["command"][1:]], folder), cwd=folder, env=env,
+                process = subprocess.Popen(sandboxed([program, *spec["command"][1:]], folder, temp), cwd=folder, env=env,
                                            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
                                            start_new_session=True)
         except OSError as error:
+            shutil.rmtree(temp, ignore_errors=True)
             note["problem"] = f"It couldn't start: {error.strerror or type(error).__name__}."
             return False
         note["starts"].append(now)
         note.pop("problem", None)
-        running_servers[key] = {"process": process, "port": port, "mark": spec["mark"], "token": token,
+        running_servers[key] = {"process": process, "port": port, "mark": spec["mark"], "token": token, "temp": temp,
                                 "started": process_started(process.pid)}
         server_tokens[token] = key
         note_pids()
@@ -2256,6 +2356,7 @@ def stop_server(profile: str, name: str) -> None:
         process.wait(timeout=3)
     except subprocess.TimeoutExpired:
         stop_group(process.pid, 9)
+    shutil.rmtree(entry["temp"], ignore_errors=True)
 
 
 def tend_servers() -> None:
@@ -2263,7 +2364,7 @@ def tend_servers() -> None:
     wanted: dict[tuple[str, str], tuple[pathlib.Path, dict]] = {}
     for profile, home in homes().items():
         for app in mini_apps(home):
-            spec = server_spec(app_details(home, app["name"]))
+            spec = server_spec(app_details(home, app["name"]), home / "hermit" / "apps" / app["name"])
             if spec and server_is_allowed(profile, app["name"], spec):
                 wanted[(profile, app["name"])] = (home, spec)
     with servers_lock:
@@ -2912,10 +3013,7 @@ terminals: dict[str, "Terminal"] = {}
 
 def terminal_device(header: str | None) -> str | None:
     """The device asking, when it may use the terminal: its own key, the switch on, and allowed in Devices."""
-    token = (header or "").removeprefix("Bearer ").strip()
-    if not token.startswith(DEVICE_PREFIX) or not authorized(header) or not integration_on("terminal"):
-        return None
-    device = device_for(token)
+    device = key_device(header) if integration_on("terminal") else None
     return device if device in terminal_devices() else None
 
 
@@ -2924,14 +3022,12 @@ def terminal_allowed(header: str | None) -> bool:
 
 
 def terminal_refusal(header: str | None) -> str:
-    token = (header or "").removeprefix("Bearer ").strip()
-    if not integration_on("terminal"):
-        return "Turn on Terminal in Settings, under Integrations."
-    if token.startswith(DEVICE_PREFIX) and authorized(header):
-        if not terminal_devices():
-            return f"No device may use the terminal yet. On your {host_word()}, run: {TERMINAL_FIRST}"
-        return "Allow the terminal on this device in Settings, under Devices."
-    return "The terminal needs this device's own key."
+    device = key_device(header)
+    if device is None:
+        return "The terminal needs this device's own key."
+    # Being allowed comes first, since only an allowed device can turn the switch on.
+    return ("Turn on Terminal in Settings, under Integrations." if device in terminal_devices()
+            else allowance_refusal("terminal"))
 
 
 def terminal_hosts() -> list[dict]:
@@ -3179,16 +3275,29 @@ def terminal_reaper() -> None:
 terminal_reaper_started = False
 
 
-def announce_terminal(device: str, host: dict) -> None:
-    """Every device hears that a session opened, and from where, so one opened by someone else stands out."""
-    name = load_access()["devices"].get(device, {}).get("name") or "A device"
+def device_notice(title: str, text: str, data: dict) -> None:
+    """Tells every device something about access to this computer, so what the owner didn't do stands out."""
     profile = "default" if "default" in homes() else next(iter(homes()), None)
     if profile is None or not (use_relay() or APNS_CONFIG.exists()):
         return
     try:
-        push(profile, f"{name} opened {host.get('name') or 'a session'}.", {"terminal": True}, title="Terminal")
-    except Exception as error:  # the session opens whether or not the notice goes out
-        print(f"terminal: notice failed: {type(error).__name__}", flush=True)
+        push(profile, text, data, title=title)
+    except Exception as error:  # what it's about goes ahead whether or not the notice goes out
+        print(f"access: notice failed: {type(error).__name__}", flush=True)
+
+
+def announce_terminal(device: str, host: dict) -> None:
+    """Every device hears that a session opened, and from where, so one opened by someone else stands out."""
+    name = load_access()["devices"].get(device, {}).get("name") or "A device"
+    device_notice("Terminal", f"{name} opened {host.get('name') or 'a session'}.", {"terminal": True})
+
+
+def announce_device(device: str) -> None:
+    """Every device hears that another was given a key, since a pairing code or a bot's key is all that takes."""
+    name = load_access()["devices"].get(device, {}).get("name") or "A device"
+    threading.Thread(target=device_notice, daemon=True, args=(
+        "New device", f"{name} can now use Hermit with your bots. If that isn't you, remove it in Settings, under Devices.",
+        {"access": True})).start()
 
 
 def terminal_open(fields: dict, device: str | None = None) -> dict:
@@ -3235,7 +3344,7 @@ def archived_sessions(profile: str) -> list[dict]:
 # report that asks every bot for theirs. Archived, not deleted, so they wait under Archived and in Desktop.
 # By name, like ringing routines, since that's what the run's title carries.
 TIDY_ROUTINES = STATE / "tidy-routines.json"
-TIDY_SECONDS = 300
+ROUTINE_TIDY_SECONDS = 300
 # Turning one on tidies its runs from this far back too.
 TIDY_DAYS = 30
 tidy_lock = threading.Lock()
@@ -3341,7 +3450,7 @@ def tidy_once() -> None:
 def tidy_loop() -> None:
     while True:
         tidy_once()
-        time.sleep(TIDY_SECONDS)
+        time.sleep(ROUTINE_TIDY_SECONDS)
 
 
 # ---- Card buttons that run on their own. A button marked "solo" carries a whole instruction, so it doesn't need
@@ -3922,7 +4031,7 @@ def mail_message(account: str, message: str, now: float | None = None) -> dict:
     headers, body = data.get("headers") or {}, data.get("message") or {}
     sender = str(headers.get("from") or "")
     name = re.sub(r"\s*<[^>]*>\s*$", "", sender).strip().strip('"') or sender
-    preview = {"from": name[:80], "address": (EMAIL.findall(sender) or [""])[0][:120],
+    preview = {"from": name[:80], "address": (EMAIL_IN_TEXT.findall(sender) or [""])[0][:120],
                "subject": str(headers.get("subject") or "")[:200],
                "says": html.unescape(str(body.get("snippet") or ""))[:300],
                "at": int(body.get("internalDate") or 0) / 1000}
@@ -4040,8 +4149,8 @@ def mail_note(account: str, message: str, post=None) -> dict:
             "reply": answer.get("reply") is True, "at_noted": time.time()}
     if note["reply"] and str(answer.get("draft") or "").strip():
         subject = str(headers.get("subject") or "")
-        reply_to = (EMAIL.findall(str(headers.get("reply_to") or "")) or [preview.get("address") or ""])[0]
-        cc = [a for a in EMAIL.findall(str(headers.get("cc") or "")) if a.lower() != account.lower()]
+        reply_to = (EMAIL_IN_TEXT.findall(str(headers.get("reply_to") or "")) or [preview.get("address") or ""])[0]
+        cc = [a for a in EMAIL_IN_TEXT.findall(str(headers.get("cc") or "")) if a.lower() != account.lower()]
         note["draft"] = {"from": account, "to": reply_to, "cc": ", ".join(cc[:6]),
                          "subject": subject if subject.lower().startswith("re:") else f"Re: {subject}",
                          "body": str(answer["draft"]).strip()[:6000], "reply_to_message_id": message}
@@ -4087,7 +4196,7 @@ def draft_to(card: dict) -> str | None:
         return None
     for field in card.get("fields") or []:
         if isinstance(field, dict) and str(field.get("label") or "").lower() == "to":
-            found = re.findall(r"[\w.+-]+@[\w-]+\.[\w.-]+", str(field.get("value") or ""))
+            found = EMAIL_IN_TEXT.findall(str(field.get("value") or ""))
             return found[0].lower() if len(found) == 1 else None
     return None
 
@@ -4108,7 +4217,7 @@ def thread_messages(account: str, message: str, cache: dict) -> list[dict]:
                 headers = {h.get("name"): str(h.get("value") or "") for h in (m.get("payload") or {}).get("headers") or []}
                 found.append({"id": m.get("id"), "at": int(m.get("internalDate") or 0) / 1000,
                               "sent": "SENT" in (m.get("labelIds") or []),
-                              "to": [a.lower() for a in EMAIL.findall(headers.get("To", ""))]})
+                              "to": [a.lower() for a in EMAIL_IN_TEXT.findall(headers.get("To", ""))]})
             break
         thread = (data.get("message") or data).get("threadId") if isinstance(data, dict) else None
         if thread and thread != message:
@@ -5448,7 +5557,6 @@ BRIEF_PEOPLE = 4
 BRIEF_THREADS = 6
 BRIEF_MAIL_DAYS = 45
 BRIEF_ITEMS = 5
-EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 briefing: set[str] = set()
 BRIEF_INSTRUCTIONS = """You keep a project's brief for its owner, from the evidence listed: cards their assistants sent
 (c1, c2, ...), mail with the people involved (m1, m2, ...), and notes a bot found in the owner's other apps, such
@@ -5788,16 +5896,16 @@ def thread_read(account: str, thread: str, cache: dict) -> dict:
         for message in (data.get("thread") or {}).get("messages") or []:
             headers = {h.get("name"): str(h.get("value") or "") for h in (message.get("payload") or {}).get("headers") or []}
             for name in ("From", "To", "Cc"):
-                people += [a.lower() for a in EMAIL.findall(headers.get(name, ""))]
+                people += [a.lower() for a in EMAIL_IN_TEXT.findall(headers.get(name, ""))]
             at = int(message.get("internalDate") or 0) / 1000
             if newest is None or at >= newest["at"]:
                 newest = {"at": at, "from": headers.get("From", "")[:120], "sent": "SENT" in (message.get("labelIds") or []),
                           # What it says, in Gmail's own snippet: a subject alone hid that a promised video went out.
                           "says": html.unescape(str(message.get("snippet") or ""))[:240],
                           "id": str(message.get("id") or ""),
-                          "reply": [a.lower() for a in EMAIL.findall(headers.get("Reply-To") or headers.get("From", ""))][:1],
-                          "to": [a.lower() for a in EMAIL.findall(headers.get("To", ""))],
-                          "cc": [a.lower() for a in EMAIL.findall(headers.get("Cc", ""))]}
+                          "reply": [a.lower() for a in EMAIL_IN_TEXT.findall(headers.get("Reply-To") or headers.get("From", ""))][:1],
+                          "to": [a.lower() for a in EMAIL_IN_TEXT.findall(headers.get("To", ""))],
+                          "cc": [a.lower() for a in EMAIL_IN_TEXT.findall(headers.get("Cc", ""))]}
         cache[key] = {"people": people, "newest": newest}
     return cache[key]
 
@@ -5817,7 +5925,7 @@ def project_people(cards: list[dict], accounts: set[str], cache: dict) -> tuple[
             used.add(ref[0])
             counts.update(thread_people(ref[0], ref[1], cache))
         text = " ".join(str(f.get("value") or "") for f in card.get("fields") or [] if isinstance(f, dict))
-        counts.update(a.lower() for a in EMAIL.findall(text))
+        counts.update(a.lower() for a in EMAIL_IN_TEXT.findall(text))
     people = [a for a, _ in counts.most_common() if a.split("@")[1] not in own_domains
               and not a.startswith(("noreply", "no-reply", "notifications", "calendar-notification"))]
     return people[:BRIEF_PEOPLE], used or set(accounts)
@@ -6661,7 +6769,7 @@ def write_drafts(slug: str, cards: list[dict], mail: list[dict], shown: list[dic
     # Anyone written to for the first time is somebody the project's mail, cards or owner named, not an address
     # that only turned up inside an email.
     named = " ".join(json.dumps(e, ensure_ascii=False) for e in shown if e["id"][0] in "ocr")
-    people = {a.lower() for a in [*(brief.get("people") or []), *EMAIL.findall(named)]} - own
+    people = {a.lower() for a in [*(brief.get("people") or []), *EMAIL_IN_TEXT.findall(named)]} - own
     try:
         busy = busy_times(account)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
@@ -9708,7 +9816,7 @@ def dictate(audio: bytes, hear=None) -> dict:
 # never adds, drops or sums up, and an answer that loses or adds too many of the words is set aside, since a
 # rougher transcript is better than one with words you didn't say.
 TIDY_MAX_CHARS = 6000
-TIDY_SECONDS = 12
+DICTATION_TIDY_SECONDS = 12
 TIDY_INSTRUCTIONS = """You clean up dictated text. The user spoke it aloud and speech-to-text wrote it down.
 Return the same message, in the same words and the same language, with only these fixes:
 - punctuation, capital letters and sentence breaks, so it reads as the speaker meant it
@@ -9765,7 +9873,7 @@ def tidy_dictation(text: str, post=None) -> dict:
     messages = [{"role": "system", "content": TIDY_INSTRUCTIONS},
                 {"role": "user", "content": f"<dictation>\n{text}\n</dictation>"}]
     response = front_request(model, messages, None, max_tokens=min(2000, 64 + len(text) // 2), post=post,
-                             temperature=0, seconds=TIDY_SECONDS)
+                             temperature=0, seconds=DICTATION_TIDY_SECONDS)
     # Not front_answer, which shapes text to be spoken and would drop characters a message can hold.
     choice = ((response.get("choices") or [{}])[0] or {}).get("message") or {}
     said = re.sub(r"<think>.*?(</think>|$)", "", str(choice.get("content") or ""), flags=re.S)
@@ -10350,7 +10458,7 @@ def ensure_tidings(run=subprocess.run) -> None:
     print("tidings: profile made", flush=True)
 
 
-def change_tidings(fields: dict) -> dict:
+def change_tidings(fields: dict, device: str | None = None) -> dict:
     with tidings_lock:
         state = tidings_state()
         for name in ("on", "web", "asks", "thumbs", "learns", "prep", "live", "clearPast", "pictures", "photos", *PHOTO_SOURCES):
@@ -10363,6 +10471,11 @@ def change_tidings(fields: dict) -> dict:
         if shared:
             with watching_lock:
                 watching = watching_state()
+                if any(value and not watching["sources"][name] for name, value in shared.items()):
+                    try:
+                        may_widen_watching(device)
+                    except PermissionError as error:
+                        raise VoiceError(str(error)) from None
                 watching["sources"].update(shared)
                 WATCHING.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 write_json(WATCHING, watching)
@@ -10806,30 +10919,36 @@ def tiding_image_file(name: str) -> pathlib.Path | None:
     return path if re.fullmatch(r"[0-9a-f]{20}\.jpg", name) and path.is_file() else None
 
 
-def public_url(url: str) -> bool:
-    """Only an https address on the open internet: never this Mac, the tailnet or the home network."""
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
-        return False
-    try:
-        addresses = {info[4][0] for info in socket.getaddrinfo(parsed.hostname, 443)}
-    except OSError:
-        return False
-    return bool(addresses) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addresses)
+FETCH_REDIRECTS = 5
 
 
 def fetch_small(url: str, most: int) -> tuple[bytes, str] | None:
-    """Up to `most` bytes of a public page or picture, and its type, or None."""
-    if not public_url(url):
-        return None
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Hermit)", "Accept": "*/*"})
+    """Up to `most` bytes of a public page or picture, and its type, or None. Each redirect is checked like the
+    first address, before anything is asked of it, and each connection goes to the address that was checked."""
     try:
-        with urllib.request.urlopen(request, timeout=10) as response:
-            if not public_url(response.geturl()):
+        for _ in range(FETCH_REDIRECTS + 1):
+            where = feed_address(url)
+            if where is None:
                 return None
-            return response.read(most + 1)[:most], response.headers.get_content_type()
-    except (OSError, ValueError, urllib.error.URLError):
+            parts = urlparse(url)
+            connection = PinnedConnection(*where)
+            try:
+                connection.request("GET", (parts.path or "/") + ("?" + parts.query if parts.query else ""),
+                                   headers={"User-Agent": "Mozilla/5.0 (Hermit)", "Accept": "*/*"})
+                reply = connection.getresponse()
+                if reply.status in (301, 302, 303, 307, 308) and reply.getheader("Location"):
+                    # Quoted as urllib does, since some sites send a bare space or accent here.
+                    url = urllib.parse.urljoin(url, urllib.parse.quote(reply.getheader("Location"), safe=string.punctuation,
+                                                                       encoding="iso-8859-1"))
+                    continue
+                if reply.status != 200:
+                    return None
+                return reply.read(most + 1)[:most], reply.headers.get_content_type()
+            finally:
+                connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
         return None
+    return None
 
 
 OG_IMAGE = re.compile(r"<meta[^>]+(?:property|name)=[\"'](?:og:image(?::secure_url)?|twitter:image)[\"'][^>]*>", re.I)
@@ -11757,6 +11876,9 @@ def integration_on(name: str) -> bool:
     return value is not False if name in ON_UNLESS_OFF else value is True
 
 
+# Switches that open the computer itself, and what a device must be allowed before it can turn one on. Any key
+# can turn one off.
+GUARDED_INTEGRATIONS = {"terminal": "terminal", "macScreen": "computer", "botBrowser": "computer", "browserLogins": "computer"}
 integrations_lock = threading.Lock()
 # What each copy of an older app last sent, to tell a switch it changed from one it only repeated.
 integration_senders: dict[str, dict] = {}
@@ -11766,12 +11888,15 @@ def integrations_view() -> dict:
     return {key: integration_on(key) for key in MAC_INTEGRATIONS + KEPT_INTEGRATIONS}
 
 
-def take_integrations(fields: dict, sender: str) -> dict:
+def take_integrations(fields: dict, sender: str, device: str | None = None) -> dict:
     """These switches are the Mac's, and every copy of the app shows them. An app says which one the owner
     just changed, and only that one is saved. Before 0.33.5 each copy sent all of its own switches every
     time it synced, so a phone, a Mac or a simulator that still had Notes off switched it off for the rest
     within the minute. An older app still sends everything, so for it only what differs from what the same
-    copy sent last time counts as a change, and its first word after the bridge starts changes nothing."""
+    copy sent last time counts as a change, and its first word after the bridge starts changes nothing.
+
+    One of GUARDED_INTEGRATIONS is turned on only by a `device` that's allowed it. The other changes are
+    saved all the same, then the refusal is raised."""
     sent = {key: fields.get(key) is True for key in MAC_INTEGRATIONS + KEPT_INTEGRATIONS if key in fields or key in MAC_INTEGRATIONS}
     with integrations_lock:
         first = not INTEGRATIONS.exists()
@@ -11784,12 +11909,18 @@ def take_integrations(fields: dict, sender: str) -> dict:
             if len(integration_senders) > 200:
                 integration_senders.pop(next(iter(integration_senders)))
             changed = list(sent) if first else [key for key in sent if before is not None and before.get(key) != sent[key]]
+        refused = [key for key in changed if sent[key] and not settings[key] and key in GUARDED_INTEGRATIONS
+                   and (device is None or device not in allowed_devices(GUARDED_INTEGRATIONS[key]))]
+        changed = [key for key in changed if key not in refused]
         if changed or first:
             settings.update({key: sent[key] for key in changed})
             INTEGRATIONS.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             write_json(INTEGRATIONS, settings)
             if changed and not first:
                 print("integrations: " + ", ".join(f"{key} {'on' if sent[key] else 'off'}" for key in changed), flush=True)
+    if refused:
+        raise PermissionError("Turn this on from the app, on a device paired with its own key." if device is None
+                              else allowance_refusal(GUARDED_INTEGRATIONS[refused[0]]))
     return settings
 
 
@@ -11918,9 +12049,17 @@ def source_reader(profile: str, source: str) -> bool:
     return source in READABLE_SOURCES and state["sources"].get(source, False) and profile in state["readers"][source]
 
 
+def may_widen_watching(device: str | None) -> None:
+    if device is None:
+        raise PermissionError("Turn watching on from the app, on a device paired with its own key.")
+    if device not in allowed_devices("computer"):
+        raise PermissionError(allowance_refusal("computer"))
+
+
 def change_watching(fields: dict, device: str | None) -> dict:
-    """Turns sources and connectors on or off. Off works with any key; on needs a device's own key, since a bot
-    holds its profile's key and mustn't be able to widen what Hermit reads."""
+    """Turns sources and connectors on or off. Off works with any key; on needs a device that's allowed the
+    computer, since a bot holds its profile's key, can trade it for a device key, and mustn't be able to widen
+    what Hermit reads."""
     sources = fields.get("sources") if isinstance(fields.get("sources"), dict) else {}
     connectors_sent = fields.get("connectors") if isinstance(fields.get("connectors"), dict) else {}
     wanted = {name: value for name, value in sources.items() if name in WATCH_SOURCES and isinstance(value, bool)}
@@ -11937,10 +12076,14 @@ def change_watching(fields: dict, device: str | None) -> dict:
             for bot, value in bots.items():
                 if bot in known and bot != TIDINGS and isinstance(value, bool):
                     wanted_readers[(source, bot)] = value
-    if device is None and (any(wanted.values()) or any(wanted_connectors.values()) or any(wanted_readers.values())):
-        raise PermissionError("Turn watching on from the app, on a device paired with its own key.")
     with watching_lock:
         state = watching_state()
+        # What's on already and is only sent again widens nothing.
+        widens = (any(value and not state["sources"][name] for name, value in wanted.items())
+                  or any(value and key not in state["connectors"] for key, value in wanted_connectors.items())
+                  or any(value and bot not in state["readers"][source] for (source, bot), value in wanted_readers.items()))
+        if widens:
+            may_widen_watching(device)
         state["sources"].update(wanted)
         for key, value in wanted_connectors.items():
             if value:
@@ -13093,7 +13236,7 @@ def udp_loop() -> None:
 # The bot browser's live view (spike). One Chromium the bots share, reached through its DevTools port
 # (bot_browser_loop forwards it from the sandbox). The app watches one tab at a time: Chrome's own
 # screencast sends a picture whenever the page changes, and taps, drags and typing go back as input events.
-# Only a device with its own key may watch or touch it, since the tab is signed in as the owner.
+# Only a device allowed the computer may watch or touch it, since the tab is signed in as the owner.
 BOT_BROWSER_CDP = os.getenv("HERMIT_BOT_BROWSER_CDP") or "http://127.0.0.1:9230"
 BROWSER_IDLE = 60
 BROWSER_FRAME_WAIT = 5.0
@@ -13618,8 +13761,8 @@ def vault_bot(profile: str | None) -> hermit_vault.Bot:
 
 
 def logins_refusal(header: str | None) -> str | None:
-    if not browser_allowed(header):
-        return "The bot browser needs this device's own key."
+    if refusal := browser_refusal(header):
+        return refusal
     if not integration_on("browserLogins"):
         return "Turn on Saved logins in Settings, under Integrations."
     return None
@@ -14006,16 +14149,16 @@ def bot_browser_loop() -> None:
         time.sleep(30)
 
 
-def browser_allowed(header: str | None) -> bool:
-    token = (header or "").removeprefix("Bearer ").strip()
-    return authorized(header) and device_for(token) is not None
+def browser_refusal(header: str | None) -> str | None:
+    """Why this caller can't watch or use the bot browser, or None when it can. Its tabs are signed in as the owner."""
+    return computer_refusal(header, "The bot browser")
 
 
 def screen_refusal(header: str | None) -> str | None:
     """Why this caller can't see or use the computer's screen, or None when it can. The whole computer is behind
-    this, so it takes the switch (off until turned on) and a device's own key, as the terminal does."""
-    if not browser_allowed(header):
-        return "The computer's screen needs this device's own key."
+    this, so it takes the switch (off until turned on) and a device that's allowed, as the terminal does."""
+    if refusal := computer_refusal(header, "The computer's screen"):
+        return refusal
     if not integration_on("macScreen"):
         return "Turn on Computer screen in Settings, under Integrations."
     return None
@@ -14048,11 +14191,28 @@ PROXY_BODY = 8_000_000
 PROXY_HEADERS = ("Content-Type", "Accept", "Idempotency-Key")
 
 
+def body_length(headers) -> int | None:
+    """How long a request's body is, or None when its headers leave that open: chunked, given twice, not a plain
+    number, or written so that two readers could take them differently."""
+    broken = (email.errors.MissingHeaderBodySeparatorDefect, email.errors.FirstHeaderLineIsContinuationDefect,
+              email.errors.InvalidHeaderDefect)
+    if any(isinstance(defect, broken) for defect in headers.defects) or "Transfer-Encoding" in headers:
+        return None
+    if any("\n" in value or "\r" in value for value in headers.values()):  # one header folded over two lines
+        return None
+    lengths = headers.get_all("Content-Length") or []
+    if not lengths:
+        return 0
+    return int(lengths[0]) if len(lengths) == 1 and re.fullmatch(r"[0-9]{1,15}", lengths[0].strip(" \t")) else None
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     # A peer that stops mid-request, or a kept-alive connection gone quiet, frees its thread after this long.
     # Streams aren't cut by it: they write a ping well inside it.
     timeout = 60
+    # Bytes of the current request's body nobody has read yet.
+    unread = 0
 
     def log_message(self, *_args):
         pass
@@ -14062,12 +14222,49 @@ class Handler(BaseHTTPRequestHandler):
         request from outside arrives through a proxy here, which says where it came from. The last address
         in that list is the one the proxy itself saw, and the only one a sender can't make up."""
         request_state.client = None
+        self.unread = 0
         if not super().parse_request():
             return False
+        length = body_length(self.headers)
+        if length is None:
+            # Where this request ends is a guess, so nothing after it on this connection can be trusted.
+            self.unread = 65536
+            self.json(400, {"error": {"message": "That request couldn't be read"}})
+            return False
+        self.unread = length
         forwarded = [part.strip() for part in (self.headers.get("X-Forwarded-For") or "").split(",") if part.strip()]
         if forwarded and ipaddress.ip_address(self.client_address[0]).is_loopback:
             request_state.client = forwarded[-1][:64]
         return True
+
+    def handle_one_request(self) -> None:
+        super().handle_one_request()
+        if self.unread:
+            # Left on the connection, the rest of the body would be read as the next request.
+            self.close_connection = True
+            self.discard_body()
+
+    def discard_body(self) -> None:
+        """Takes in a little of what's still arriving, so the reply isn't lost to a reset connection."""
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(1)
+            deadline = time.monotonic() + 3
+            while self.unread > 0 and time.monotonic() < deadline:
+                data = self.rfile.read1(min(self.unread, 65536))
+                if not data:
+                    break
+                self.unread -= len(data)
+        except (OSError, ValueError):
+            pass
+
+    def end_headers(self) -> None:
+        # Every reply passes here, whichever way it's written. One sent with the body still unread says the
+        # connection ends with it.
+        if self.unread and not self.close_connection:
+            self.send_header("Connection", "close")
+        super().end_headers()
 
     def hermes_proxy(self) -> bool:
         """Passes a request under /hermes/<profile>/ to that profile's own API, with its real key put in.
@@ -14437,8 +14634,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(401, {"error": "unauthorized"})
             return self.json(200, integrations_view())
         if url.path in ("/browser/logins", "/browser/vault"):
-            if (refusal := logins_refusal(header)) and not (url.path == "/browser/vault" and browser_allowed(header)):
-                return self.json(401 if "own key" in refusal else 409, {"error": refusal})
+            refusal = browser_refusal(header)
+            if refusal and url.path == "/browser/logins" and key_device(header):
+                # In place of the list, where every version of the app shows a note.
+                return self.json(200, {"site": (query.get("site") or [""])[0], "logins": [], "note": refusal})
+            if refusal:
+                return self.json(403, {"error": refusal})
+            if url.path == "/browser/logins" and (refusal := logins_refusal(header)):
+                return self.json(409, {"error": refusal})
             try:
                 if url.path == "/browser/vault":
                     return self.json(200, vault_status())
@@ -14448,12 +14651,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(503, {"error": str(error) or "The saved logins couldn't be read"})
         if url.path == "/screen":
             # What's allowed, readable with the switch off, so Settings can say what the computer still needs.
-            if not browser_allowed(header):
-                return self.json(401, {"error": "The computer's screen needs this device's own key."})
+            if refusal := computer_refusal(header, "The computer's screen"):
+                return self.json(403, {"error": refusal})
             return self.json(200, screen_state())
         if url.path == "/screen/frame":
             if (refusal := screen_refusal(header)):
-                return self.json(401, {"error": refusal})
+                return self.json(403, {"error": refusal})
             try:
                 after = int((query.get("after") or ["0"])[0] or 0)
                 limit = int((query.get("size") or ["0"])[0] or hermit_screen.SIZES[-1])
@@ -14472,8 +14675,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(frame)
             return
         if url.path in ("/browser/tabs", "/browser/frame"):
-            if not browser_allowed(header):
-                return self.json(401, {"error": "The bot browser needs this device's own key."})
+            if refusal := browser_refusal(header):
+                return self.json(403, {"error": refusal})
             try:
                 if url.path == "/browser/tabs":
                     return self.json(200, {"tabs": browser_tabs(), "bots": browser_bots()})
@@ -14829,7 +15032,9 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             length = 0
         # Never a negative length, which would mean "read until the connection closes".
-        return self.rfile.read(max(0, min(length, limit + 1)))
+        data = self.rfile.read(max(0, min(length, limit + 1)))
+        self.unread = max(0, self.unread - len(data))
+        return data
 
     def do_POST(self):
         path = urlparse(self.path).path
@@ -14858,6 +15063,7 @@ class Handler(BaseHTTPRequestHandler):
             fields = json.loads(self.body(4096) or b"{}")
             name = str((fields.get("device") or {}).get("name") or "") if isinstance(fields.get("device"), dict) else ""
             device, token = new_device(name)
+            announce_device(device)
             print(f"access: paired through the sign-in proxy as {email}", flush=True)
             bots = [{"profile": profile} for profile, home in homes().items() if api_key(home)]
             url = str(trust.get("url") or "").rstrip("/") or f"https://{self.headers.get('Host') or 'localhost'}"
@@ -14870,6 +15076,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(fields.get("device"), dict):
                 # An app that names itself gets a key of its own, and no profile keys at all.
                 device, token = new_device(str(fields["device"].get("name") or ""))
+                announce_device(device)
                 claimed = {"url": claimed["url"], "device": device, "token": token,
                            "bots": [{"profile": bot["profile"]} for bot in claimed["bots"]]}
             return self.json(200, claimed)
@@ -14877,15 +15084,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.hermes_proxy()
         if path.startswith("/terminal/"):
             return self.terminal_action(path, header)
-        if path == "/access/terminal":
+        if path in ("/access/terminal", "/access/computer"):
             data = self.body(4096)
-            token = (header or "").removeprefix("Bearer ").strip()
-            asking = device_for(token) if token.startswith(DEVICE_PREFIX) and authorized(header) else None
+            asking = key_device(header)
             if asking is None:
                 return self.json(401, {"error": {"message": "This needs a device's own key."}})
             try:
                 fields = json.loads(data or b"{}")
-                set_terminal_device(asking, str(fields.get("id") or ""), fields.get("on") is True)
+                set_allowance(asking, str(fields.get("id") or ""), fields.get("on") is True, path.rsplit("/", 1)[1])
             except PermissionError as error:
                 return self.json(403, {"error": {"message": str(error)}})
             except (KeyError, ValueError, AttributeError):
@@ -14905,6 +15111,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/access/enroll":
                 # A device paired before device keys existed trades the keys it holds for one of its own.
                 device, token = new_device(str(fields.get("name") or ""))
+                announce_device(device)
                 return self.json(200, {"device": device, "token": token, "bots": [{"profile": name} for name in homes()]})
             if path == "/access/revoke":
                 if not revoke_device(str(fields.get("id") or "")):
@@ -15089,7 +15296,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(400, {"error": {"message": "That request couldn't be read"}})
             sender = hashlib.sha256("\n".join(self.headers.get(name) or "" for name in
                                               ("Authorization", "User-Agent", "X-Forwarded-For")).encode()).hexdigest()
-            return self.json(200, take_integrations(fields, sender))
+            try:
+                return self.json(200, take_integrations(fields, sender, key_device(header)))
+            except PermissionError as error:
+                return self.json(403, {"error": {"message": str(error)}})
         if path == "/watch-guide":
             data = self.body()
             if not authorized(header):
@@ -15111,7 +15321,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, value)
         if path in ("/screen/input", "/screen/ask"):
             if (refusal := screen_refusal(header)):
-                return self.json(401, {"error": refusal})
+                return self.json(403, {"error": refusal})
             fields = json.loads(self.body(65536) or b"{}")
             try:
                 if path == "/screen/ask":
@@ -15122,8 +15332,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(503, {"error": str(error) or "The computer didn't take that"})
             return self.json(200, {"ok": True})
         if path in ("/browser/open", "/browser/input", "/browser/fill", "/browser/signin", "/browser/login"):
-            if not browser_allowed(header):
-                return self.json(401, {"error": "The bot browser needs this device's own key."})
+            if refusal := browser_refusal(header):
+                return self.json(403, {"error": refusal})
             fields = json.loads(self.body(65536) or b"{}")
             try:
                 if path == "/browser/login":
@@ -15258,7 +15468,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(fields, dict):
                 return self.json(400, {"error": {"message": "That request couldn't be read"}})
             if path == "/tidings/settings":
-                return self.guarded(lambda: change_tidings(fields))
+                return self.guarded(lambda: change_tidings(fields, key_device(header)))
             if path == "/tidings/refresh":
                 started = start_tidings(pressed=True)
                 return self.json(200, tidings_view() | {"started": started})

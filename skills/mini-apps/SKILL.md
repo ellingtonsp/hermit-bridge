@@ -81,7 +81,8 @@ Call `hermit_mini_app` again with `server`:
 
 Then write the server in the same folder. The user's computer starts it after they allow it in the app,
 keeps it running, and restarts it if it stops. Tell the user: "Open the mini app and allow its server."
-They are asked again whenever `command` or `secrets` change, so settle those before asking.
+They are asked again whenever `command`, `secrets` or a code file changes, and the server stops until they allow
+it, so settle and check those before asking, and tell them when you change one later. Data files can change freely.
 
 What the server must do:
 
@@ -89,6 +90,8 @@ What the server must do:
 - Answer under `/api/`. The page's `fetch("api/state")` arrives as `GET /api/state`.
 - Use Python's standard library or Node's built-in modules. Don't install packages: the server runs in a
   bare environment and an install the user didn't ask for is a surprise.
+- Keep temporary files in the folder `TMPDIR` names, and anything worth keeping in the app's own folder. On a
+  Mac it can't reach other programs there: no Docker, no opening or scripting apps, no background jobs.
 - Answer within 30 seconds, with at most 10 MB. No streaming or websockets: the page polls.
 - Keep working when a service is down. Cache the last good answer and say how old it is.
 
