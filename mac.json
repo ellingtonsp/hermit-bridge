@@ -1,9 +1,9 @@
 {
  "version": "1.4.1",
- "build": 54,
- "file": "Hermit-1.4.1-54.dmg",
- "sha256": "f6f1f03092bbe2a8ab15886afaafb6611c13c59c92343d9b1910f65c24b0e06b",
- "notes": "Dictation that keeps up through pauses and carries on a typed message; a live view of the bot browser and the computer's screen, with saved logins; projects with a next step, set up by your bots; a new welcome; security fixes",
- "size": 32155604,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-54/Hermit-1.4.1-54.dmg"
+ "build": 55,
+ "file": "Hermit-1.4.1-55.dmg",
+ "sha256": "9f529d0bd1a816ae4f441831e31f9491edc409ad9fdd23db71bc08ac8343b1c4",
+ "notes": "Fixes a crash when signing in from the bot browser; looks for updates while it's open, with Check for Updates in the Hermit menu",
+ "size": 32175403,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-55/Hermit-1.4.1-55.dmg"
 }
