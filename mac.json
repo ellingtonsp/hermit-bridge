@@ -1,9 +1,9 @@
 {
  "version": "1.4.1",
- "build": 55,
- "file": "Hermit-1.4.1-55.dmg",
- "sha256": "9f529d0bd1a816ae4f441831e31f9491edc409ad9fdd23db71bc08ac8343b1c4",
- "notes": "Fixes a crash when signing in from the bot browser; looks for updates while it's open, with Check for Updates in the Hermit menu",
- "size": 32175403,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-55/Hermit-1.4.1-55.dmg"
+ "build": 56,
+ "file": "Hermit-1.4.1-56.dmg",
+ "sha256": "d82d8096fb17b3f749513a122a5d3fdfe90207a99270a9bfe72f40c9598859f1",
+ "notes": "Calls on your own OpenAI API key work, with OpenAI's newest voice; number tiles on cards line up",
+ "size": 32183665,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-56/Hermit-1.4.1-56.dmg"
 }
