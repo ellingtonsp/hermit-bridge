@@ -1,9 +1,9 @@
 {
- "version": "1.4",
- "build": 45,
- "file": "Hermit-1.4-45.dmg",
- "sha256": "9d3e3d13066bc09fb6d9d065e6f28ed8bf4780c157637110b94822b387fd59e8",
- "notes": "Hermit is open source; Something else on cards; decision cards survive a compacted chat",
- "size": 29612339,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-45/Hermit-1.4-45.dmg"
+ "version": "1.4.1",
+ "build": 54,
+ "file": "Hermit-1.4.1-54.dmg",
+ "sha256": "f6f1f03092bbe2a8ab15886afaafb6611c13c59c92343d9b1910f65c24b0e06b",
+ "notes": "Dictation that keeps up through pauses and carries on a typed message; a live view of the bot browser and the computer's screen, with saved logins; projects with a next step, set up by your bots; a new welcome; security fixes",
+ "size": 32155604,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-54/Hermit-1.4.1-54.dmg"
 }
