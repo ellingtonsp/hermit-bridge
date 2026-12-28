@@ -93,6 +93,9 @@ UPLOAD_DAYS = 30
 WATCH_SECONDS = 180
 OPENAI_KEY = STATE / "openai.key"
 OPENAI_BASE = "https://api.openai.com/v1"
+# The subscription's name is the one Codex itself uses. That service takes any name and never says which model
+# answered, so a newer one can't be confirmed there; an API key's service refuses a name it doesn't know.
+LIVE_MODELS = {"subscription": "gpt-live-1.1-codex", "api": "gpt-live-1.2"}
 # The two services use different voices. A name from the wrong list isn't refused by the Codex service:
 # the call connects and stays silent, so it's checked here.
 VOICES = {
@@ -9772,7 +9775,7 @@ def start_voice_session(billing: str, sdp: str, instructions: str, voice: str | 
         token, account = codex_credentials()
         status, answer, location = post_json(CODEX_LIVE_URL, {
             "Authorization": f"Bearer {token}", "ChatGPT-Account-Id": account, "OpenAI-Alpha": "quicksilver=v2",
-        }, {"sdp": sdp, "session": voice_config("gpt-live-1-codex", voice or "cove", instructions, name)})
+        }, {"sdp": sdp, "session": voice_config(LIVE_MODELS[billing], voice or "cove", instructions, name)})
         if not 200 <= status < 300:
             raise VoiceError(f"Your Codex subscription refused the call ({status})")
         call = urllib.parse.urlparse(location).path.rstrip("/").rsplit("/", 1)[-1]
@@ -9783,7 +9786,7 @@ def start_voice_session(billing: str, sdp: str, instructions: str, voice: str | 
         raise VoiceError("Add an OpenAI API key first")
     status, answer, _ = post_json(f"{OPENAI_BASE}/live/sessions", {
         "Authorization": f"Bearer {OPENAI_KEY.read_text().strip()}",
-    }, {"session": voice_config("gpt-live-1", voice or "marin", instructions, name), "transport": {"type": "webrtc", "sdp": sdp}})
+    }, {"session": voice_config(LIVE_MODELS["api"], voice or "marin", instructions, name), "transport": {"type": "webrtc", "sdp": sdp}})
     if not 200 <= status < 300:
         raise VoiceError(f"OpenAI refused the call ({status})")
     parsed = json.loads(answer)
