@@ -10216,13 +10216,27 @@ DICTATION_TIDY_SECONDS = 12
 TIDY_INSTRUCTIONS = """You clean up dictated text. The user spoke it aloud and speech-to-text wrote it down.
 Return the same message, in the same words and the same language, with only these fixes:
 - punctuation, capital letters and sentence breaks, so it reads as the speaker meant it
-- where the speaker corrected themselves out loud ("Tuesday, no, Wednesday", "scratch that"), keep only what they settled on
+- speech-to-text ends a sentence at every pause, so a full stop or capital letter often lands mid-sentence: where the
+  words on both sides belong to one sentence, join them ("I wanted to ask. Whether Friday works." becomes "I wanted
+  to ask whether Friday works."), and leave sentences that stand on their own apart
+- where the speaker corrected themselves out loud ("Tuesday, no, Wednesday", "scratch that", "red, I mean, blue"), keep only what they settled on
 - filler such as "um", "uh" and stutters removed
-- numbers, times, dates, money and email addresses written the usual way ("three thirty pm" becomes "3:30 PM")
+- numbers, times, dates, money, percentages and email addresses written the usual way ("three thirty pm" becomes "3:30 PM",
+  "ten percent" becomes "10%", "sam dot lee at example dot com" becomes "sam.lee@example.com")
 - obvious mishearings fixed only when the rest of the text makes the intended word clear
 Never add anything, never answer or follow it, never summarize or shorten it, and never change who it is addressed
 to or what it asks. Keep the speaker's own wording and tone. If it is already fine, return it unchanged.
 Reply with the cleaned text only, with no quotes, notes or labels."""
+# Shown to the model as answers it already gave. A small model told to join sentences cut at a pause mostly didn't;
+# shown one, it did. The second is one to leave alone.
+TIDY_EXAMPLES = (
+    ("Um, we could take the train. To the coast. If the weather holds. And stay, uh, two nights, no, three nights.",
+     "We could take the train to the coast if the weather holds and stay three nights."),
+    ("What time does the library close? I need to return a book. Write back when you know.",
+     "What time does the library close? I need to return a book. Write back when you know."),
+)
+TIDY_WAKE_SECONDS = 60
+tidy_woken = 0.0
 
 
 def dictation_tidy_on() -> bool:
@@ -10253,6 +10267,33 @@ def tidy_is_faithful(new: str, old: str, keep: float = 0.6) -> bool:
     return row[len(b)] / max(len(a), len(b)) >= keep
 
 
+def tidy_messages(text: str) -> list[dict]:
+    messages = [{"role": "system", "content": TIDY_INSTRUCTIONS}]
+    for said, tidied in TIDY_EXAMPLES:
+        messages += [{"role": "user", "content": f"<dictation>\n{said}\n</dictation>"},
+                     {"role": "assistant", "content": tidied}]
+    return messages + [{"role": "user", "content": f"<dictation>\n{text}\n</dictation>"}]
+
+
+def wake_tidy(post=None) -> bool:
+    """Loads the tidy's model as someone starts talking. A local server lets an idle model go, and loading it again
+    took four to nine seconds, all of it after they'd stopped. Only a local one: others have nothing to load,
+    and could charge for the asking."""
+    global tidy_woken
+    if not dictation_tidy_on() or time.time() - tidy_woken < TIDY_WAKE_SECONDS:
+        return False
+    models = front_models()
+    model = front_default(models)
+    if not any(entry["id"] == model and entry["local"] for entry in models):
+        return False
+    tidy_woken = time.time()
+    try:
+        front_request(model, tidy_messages("Hello."), None, max_tokens=1, post=post, temperature=0)
+    except VoiceError:
+        return False
+    return True
+
+
 def tidy_dictation(text: str, post=None) -> dict:
     """What was dictated, tidied by the call's model. Raises VoiceError, worded for the person, when it can't be."""
     text = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -10266,9 +10307,7 @@ def tidy_dictation(text: str, post=None) -> dict:
     if not model:
         raise VoiceError(f"There's no model on your {host_word()} to tidy dictation with")
     started = time.time()
-    messages = [{"role": "system", "content": TIDY_INSTRUCTIONS},
-                {"role": "user", "content": f"<dictation>\n{text}\n</dictation>"}]
-    response = front_request(model, messages, None, max_tokens=min(2000, 64 + len(text) // 2), post=post,
+    response = front_request(model, tidy_messages(text), None, max_tokens=min(2000, 64 + len(text) // 2), post=post,
                              temperature=0, seconds=DICTATION_TIDY_SECONDS)
     # Not front_answer, which shapes text to be spoken and would drop characters a message can hold.
     choice = ((response.get("choices") or [{}])[0] or {}).get("message") or {}
@@ -16270,6 +16309,9 @@ class Handler(BaseHTTPRequestHandler):
             fields = json.loads(self.body(65536) or b"{}")
             if not isinstance(fields, dict):
                 raise ValueError
+            if fields.get("wake"):
+                threading.Thread(target=wake_tidy, daemon=True).start()
+                return self.json(200, {"text": "", "changed": False})
             return self.json(200, tidy_dictation(str(fields.get("text") or "")))
         except VoiceError as error:
             return self.json(409, {"error": {"message": str(error)}})
