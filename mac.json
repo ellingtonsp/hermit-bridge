@@ -1,9 +1,9 @@
 {
- "version": "1.4.1",
- "build": 56,
- "file": "Hermit-1.4.1-56.dmg",
- "sha256": "d82d8096fb17b3f749513a122a5d3fdfe90207a99270a9bfe72f40c9598859f1",
- "notes": "Calls on your own OpenAI API key work, with OpenAI's newest voice; number tiles on cards line up",
- "size": 32183665,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-56/Hermit-1.4.1-56.dmg"
+ "version": "1.5",
+ "build": 58,
+ "file": "Hermit-1.5-58.dmg",
+ "sha256": "0696df60e8c5192fc9dbe7dd913ed1ef9131d9f445b0a361f694344068ba02af",
+ "notes": "Drop pictures and files on a chat, an Android phone for your bots (beta), workspace setup, full new bots, and better dictation.",
+ "size": 32597611,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-58/Hermit-1.5-58.dmg"
 }
