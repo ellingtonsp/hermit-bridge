@@ -1,9 +1,9 @@
 {
  "version": "1.5",
- "build": 58,
- "file": "Hermit-1.5-58.dmg",
- "sha256": "0696df60e8c5192fc9dbe7dd913ed1ef9131d9f445b0a361f694344068ba02af",
- "notes": "Drop pictures and files on a chat, an Android phone for your bots (beta), workspace setup, full new bots, and better dictation.",
- "size": 32597611,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-58/Hermit-1.5-58.dmg"
+ "build": 59,
+ "file": "Hermit-1.5-59.dmg",
+ "sha256": "143c05eb18b19ffbbbf1eb7d60e0f3ba32cbd8bbad53f0ff998a101b883f7859",
+ "notes": "Fixes a crash when scrolling with a mouse wheel on macOS 27.",
+ "size": 32605458,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-59/Hermit-1.5-59.dmg"
 }
