@@ -56,6 +56,7 @@ from urllib.parse import parse_qs, urlparse
 import jwt
 from hermit_decisions import DecisionStore, day_of
 import concurrent.futures
+import hermit_android
 import hermit_screen
 import hermit_setup
 import hermit_vault
@@ -163,7 +164,7 @@ SIGNALS_STATE = STATE / "signals.json"
 # Switches the plugin enforces on the Mac. Anything else the app sends is ignored.
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
-KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen", "browserLogins",
+KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen", "androidPhone", "browserLogins",
                      "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep", "nextMessage")
 # Switches that are on until someone turns them off.
 ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep",
@@ -977,7 +978,7 @@ LIVE_PHRASES = [(("execute_code",), "Running code"), (("terminal",), "Running a 
                 (("calendar", "event"), "Looking at your calendar"), (("notion",), "Checking Notion"),
                 (("slack",), "Checking Slack"), (("linear", "github"), "Checking your tickets"),
                 (("drive", "docs", "sheets", "slides"), "Looking through your documents"),
-                (("web_search", "web_extract", "x_search"), "Looking that up"), (("browser",), "Browsing"),
+                (("web_search", "web_extract", "x_search"), "Looking that up"), (("browser",), "Browsing"), (("hermit_phone",), "Using the phone"),
                 (("memory", "session_search"), "Remembering"), (("message_agent",), "Asking a teammate"),
                 (("image",), "Making an image"), (("read_file", "search_files", "write_file", "patch"), "Going through files")]
 
@@ -991,7 +992,7 @@ LIVE_ICONS = [(("execute_code",), "chevron.left.forwardslash.chevron.right"), ((
               (("calendar", "event"), "calendar"), (("notion",), "doc.richtext"),
               (("slack",), "bubble.left.and.bubble.right"), (("linear", "github"), "checklist"),
               (("drive", "docs", "sheets", "slides"), "folder"), (("web_search", "web_extract", "x_search"), "magnifyingglass"),
-              (("browser",), "safari"), (("image", "vision"), "photo"),
+              (("browser",), "safari"), (("hermit_phone",), "candybarphone"), (("image", "vision"), "photo"),
               (("read_file", "search_files", "write_file", "patch"), "doc.on.doc"), (("cronjob", "cron"), "clock"),
               (("send_message",), "paperplane")]
 
@@ -12409,7 +12410,8 @@ def integration_on(name: str) -> bool:
 
 # Switches that open the computer itself, and what a device must be allowed before it can turn one on. Any key
 # can turn one off.
-GUARDED_INTEGRATIONS = {"terminal": "terminal", "macScreen": "computer", "botBrowser": "computer", "browserLogins": "computer"}
+GUARDED_INTEGRATIONS = {"terminal": "terminal", "macScreen": "computer", "botBrowser": "computer", "browserLogins": "computer",
+                        "androidPhone": "computer"}
 integrations_lock = threading.Lock()
 # What each copy of an older app last sent, to tell a switch it changed from one it only repeated.
 integration_senders: dict[str, dict] = {}
@@ -14879,6 +14881,52 @@ def screen_refusal(header: str | None) -> str | None:
     return None
 
 
+def android_refusal(header: str | None) -> str | None:
+    """Why this caller can't see or use the Android phone, or None when it can. It's signed in as the owner, or
+    as an account they made for it, so it's guarded as the computer's own screen is."""
+    if refusal := computer_refusal(header, "The Android phone"):
+        return refusal
+    if not integration_on("androidPhone"):
+        return "Turn on Android phone in Settings, under Integrations."
+    return None
+
+
+android_views: dict[int, "hermit_screen.ScreenView"] = {}
+
+
+def android_grab(limit: int, last: int | None = None) -> tuple[bytes | None, int, tuple[int, int]]:
+    try:
+        return hermit_android.grab(limit, last)
+    except hermit_android.PhoneError as error:
+        raise hermit_screen.ScreenError(str(error)) from None
+
+
+def android_view(limit: int) -> "hermit_screen.ScreenView":
+    """Pictures of the phone while someone is watching, made the way the computer's screen's are."""
+    size = min(hermit_screen.SIZES, key=lambda known: abs(known - limit))
+    with hermit_screen.views_lock:
+        found = android_views.get(size)
+        if found is None or found.closed:
+            found = android_views[size] = hermit_screen.ScreenView(size, grab=android_grab, pause=0.2)
+        return found
+
+
+def android_state() -> dict:
+    return {"on": integration_on("androidPhone"), **hermit_android.state()}
+
+
+def android_loop() -> None:
+    """Turns the phone off once nobody has used it for a while, or the switch is off. It holds several
+    gigabytes of memory while it's on."""
+    while True:
+        time.sleep(60)
+        try:
+            if hermit_android.rest(integration_on("androidPhone")):
+                print("android: turned off, not in use", flush=True)
+        except Exception as error:
+            print(f"android: {type(error).__name__}", flush=True)
+
+
 SCREEN_SETTLE = 30.0
 STARTED = time.monotonic()
 
@@ -15394,6 +15442,31 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(204)
             self.send_response(200)
             self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(frame)))
+            self.send_header("X-Frame-Seq", str(seq))
+            self.send_header("X-Frame-Size", f"{width}x{height}")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(frame)
+            return
+        if url.path == "/android":
+            # Readable with the switch off, so Settings can say what setting it up takes.
+            if refusal := computer_refusal(header, "The Android phone"):
+                return self.json(403, {"error": refusal})
+            return self.json(200, android_state())
+        if url.path == "/android/frame":
+            if refusal := android_refusal(header):
+                return self.json(403, {"error": refusal})
+            try:
+                after = int((query.get("after") or ["0"])[0] or 0)
+                limit = int((query.get("size") or ["0"])[0] or hermit_screen.SIZES[-1])
+                seq, frame, (width, height) = android_view(limit).next_frame(after)
+            except (hermit_screen.ScreenError, ValueError) as error:
+                return self.json(503, {"error": str(error) or "The Android phone can't be shown"})
+            if seq <= after or not frame:
+                return self.reply(204)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png" if frame[:4] == b"\x89PNG" else "image/jpeg")
             self.send_header("Content-Length", str(len(frame)))
             self.send_header("X-Frame-Seq", str(seq))
             self.send_header("X-Frame-Size", f"{width}x{height}")
@@ -16081,6 +16154,27 @@ class Handler(BaseHTTPRequestHandler):
             except (hermit_screen.ScreenError, ValueError, TypeError) as error:
                 return self.json(503, {"error": str(error) or "The computer didn't take that"})
             return self.json(200, {"ok": True})
+        if path in ("/android/setup", "/android/start", "/android/stop", "/android/input", "/android/bots"):
+            if refusal := android_refusal(header):
+                return self.json(403, {"error": refusal})
+            fields = json.loads(self.body(65536) or b"{}")
+            fields = fields if isinstance(fields, dict) else {}
+            try:
+                if path == "/android/input":
+                    hermit_android.act(fields)
+                    return self.json(200, {"ok": True})
+                if path == "/android/setup":
+                    hermit_android.set_up(fields.get("agreed") is True)
+                elif path == "/android/start":
+                    hermit_android.start(wait=False)
+                elif path == "/android/stop":
+                    hermit_android.stop()
+                else:
+                    known = homes()
+                    hermit_android.choose_bots([bot for bot in fields.get("bots") or [] if isinstance(bot, str) and bot in known])
+            except (hermit_android.PhoneError, OSError, ValueError, TypeError) as error:
+                return self.json(503, {"error": str(error) or "The Android phone didn't take that"})
+            return self.json(200, android_state())
         if path in ("/browser/open", "/browser/input", "/browser/fill", "/browser/signin", "/browser/login"):
             if refusal := browser_refusal(header):
                 return self.json(403, {"error": refusal})
@@ -16606,4 +16700,5 @@ if __name__ == "__main__":
     threading.Thread(target=signals_loop, daemon=True).start()
     threading.Thread(target=tidy_loop, daemon=True).start()
     threading.Thread(target=bot_browser_loop, daemon=True).start()
+    threading.Thread(target=android_loop, daemon=True).start()
     Server(("127.0.0.1", HTTP_PORT), Handler).serve_forever()
