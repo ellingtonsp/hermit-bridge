@@ -530,7 +530,10 @@ def load_access() -> dict:
             # Once on, the profile keys stop working here, and only device keys open the bridge.
             "only": saved.get("only") is True,
             # Whether the devices from before sending took an allowance have been given it.
-            "mailSettled": saved.get("mailSettled") is True}
+            "mailSettled": saved.get("mailSettled") is True,
+            # When an app last used a profile key, and since when that has been noted, so the owner can tell
+            # whether refusing them would shut anything out.
+            **{name: float(saved[name]) for name in ("sharedSeen", "sharedSince") if isinstance(saved.get(name), (int, float))}}
 
 
 def save_access(state: dict) -> None:
@@ -564,6 +567,50 @@ def new_device(name: str) -> tuple[str, str]:
     return device, token
 
 
+# The connections each device has open, so taking its key away also ends what it's in the middle of.
+device_connections: dict[str, set[socket.socket]] = {}
+connections_lock = threading.Lock()
+
+
+def note_shared_key() -> None:
+    """An app somewhere still uses a profile key. Written as rarely as a device being seen."""
+    if time.time() - load_access().get("sharedSeen", 0) <= DEVICE_SEEN_SECONDS:
+        return
+    with access_lock:
+        state = load_access()
+        state["sharedSeen"] = time.time()
+        save_access(state)
+
+
+def forget_connection(connection: socket.socket) -> None:
+    with connections_lock:
+        for device in [name for name, held in device_connections.items() if connection in held]:
+            device_connections[device].discard(connection)
+            if not device_connections[device]:
+                del device_connections[device]
+
+
+def cut_off(device: str) -> None:
+    """What a device keeps besides its key: where its notifications and Live Activities go, and open connections.
+    The one this request came on is left, so a device giving its own key back still hears that it worked."""
+    with devices_lock:
+        before = load_devices()
+        kept = [entry for entry in before if entry.get("device") != device]
+        if len(kept) != len(before):
+            save_devices(kept)
+    with live_lock:
+        for entry in live.values():
+            for token in [name for name, target in (entry.get("targets") or {}).items() if target.get("device") == device]:
+                del entry["targets"][token]
+    with connections_lock:
+        held = device_connections.pop(device, set()) - {getattr(request_state, "connection", None)}
+    for connection in held:
+        try:
+            connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
 def device_for(token: str) -> str | None:
     """Which device a key belongs to. Noting that it was seen is rare, so most requests write nothing."""
     wanted = key_hash(token)
@@ -574,6 +621,10 @@ def device_for(token: str) -> str | None:
                 if time.time() - float(entry.get("seen") or 0) > DEVICE_SEEN_SECONDS:
                     entry["seen"] = time.time()
                     save_access(state)
+                # Under the same lock a key is taken away in, so a request is either refused or cut off.
+                if (connection := getattr(request_state, "connection", None)) is not None:
+                    with connections_lock:
+                        device_connections.setdefault(device, set()).add(connection)
                 return device
     return None
 
@@ -584,6 +635,7 @@ def revoke_device(device: str) -> bool:
         if state["devices"].pop(device, None) is None:
             return False
         save_access(state)
+    cut_off(device)
     print("access: a device's key taken away", flush=True)
     return True
 
@@ -592,7 +644,8 @@ def devices_view(header: str | None) -> dict:
     token = (header or "").removeprefix("Bearer ").strip()
     mine = device_for(token) if token.startswith(DEVICE_PREFIX) else None
     state = load_access()
-    return {"only": state["only"], "terminalApproving": can_approve(mine, "terminal"),
+    return {"only": state["only"], "sharedSeen": state.get("sharedSeen"), "sharedSince": state.get("sharedSince"),
+            "terminalApproving": can_approve(mine, "terminal"),
             "computerApproving": can_approve(mine, "computer"), "mailApproving": can_approve(mine, "mail"), "devices": [
         {"id": device, "name": entry.get("name"), "made": entry.get("made"), "seen": entry.get("seen"), "this": device == mine,
          "terminal": entry.get("terminal") is True, "computer": holds_allowance(entry, "computer"),
@@ -646,6 +699,14 @@ def settle_mail_allowance() -> None:
         state["mailSettled"] = True
         save_access(state)
     print(f"access: sending kept for {len(state['devices'])} devices", flush=True)
+
+
+def start_noting_shared_keys() -> None:
+    with access_lock:
+        state = load_access()
+        if "sharedSince" not in state:
+            state["sharedSince"] = time.time()
+            save_access(state)
 
 
 def allow_device_here(device: str, what: str) -> str:
@@ -754,7 +815,11 @@ def authorized(header: str | None, profile: str | None = None) -> bool:
         allowed = known and (profile is None or profile in targets)
     else:
         keys = {name: key for name, home in targets.items() if (key := api_key(home))}
-        known = any(hmac.compare_digest(token, key) for key in keys.values()) and not load_access()["only"]
+        known = any(hmac.compare_digest(token, key) for key in keys.values())
+        if known and load_access()["only"]:
+            request_state.own_key_needed, known = True, False
+        elif known and client:
+            note_shared_key()
         allowed = known and any(hmac.compare_digest(token, key) for name, key in keys.items() if profile in (None, name))
     if not known and client:
         note_wrong_key(client)
@@ -1314,7 +1379,7 @@ def live_send(entry: dict, payload: dict, priority: int) -> None:
 
 def live_post(entry: dict, payload: dict, priority: int) -> None:
     """To every device showing this activity. A phone and an iPad can both have it up."""
-    for target in list((entry.get("targets") or {}).values()) or [entry]:
+    for target in list(entry["targets"].values()) if "targets" in entry else [entry]:
         threading.Thread(target=live_send, args=(target, payload, priority), daemon=True).start()
 
 
@@ -3576,11 +3641,12 @@ def announce_terminal(device: str, host: dict) -> None:
     device_notice("Terminal", f"{name} opened {host.get('name') or 'a session'}.", {"terminal": True})
 
 
-def announce_device(device: str) -> None:
-    """Every device hears that another was given a key, since a pairing code or a bot's key is all that takes."""
+def announce_device(device: str, moved: bool = False) -> None:
+    """Every device hears that another was given a key, since a pairing code or a bot's key is all that takes.
+    `moved` is one that says it was already paired, which a bot's key could say too."""
     name = load_access()["devices"].get(device, {}).get("name") or "A device"
     threading.Thread(target=device_notice, daemon=True, args=(
-        "New device", f"{name} can now use Hermit with your bots. If that isn't you, remove it in Settings, under Devices.",
+        "New device", f"{name} {'now has its own key for' if moved else 'can now use Hermit with'} your bots. If that isn't you, remove it in Settings, under Devices.",
         {"access": True})).start()
 
 
@@ -15546,6 +15612,15 @@ class Handler(BaseHTTPRequestHandler):
     # Bytes of the current request's body nobody has read yet.
     unread = 0
 
+    def setup(self) -> None:
+        super().setup()
+        request_state.connection = self.connection
+
+    def finish(self) -> None:
+        request_state.connection = None
+        forget_connection(self.connection)
+        super().finish()
+
     def log_message(self, *_args):
         pass
 
@@ -15554,6 +15629,7 @@ class Handler(BaseHTTPRequestHandler):
         request from outside arrives through a proxy here, which says where it came from. The last address
         in that list is the one the proxy itself saw, and the only one a sender can't make up."""
         request_state.client = None
+        request_state.own_key_needed = False
         self.unread = 0
         if not super().parse_request():
             return False
@@ -15679,6 +15755,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def json(self, status: int, value) -> None:
+        if status == 401 and getattr(request_state, "own_key_needed", False):
+            value = {"error": {"code": "own_key_needed",
+                               "message": f"Your {host_word()} only takes devices with a key of their own. Pair this one again."}}
         self.reply(status, json.dumps(value).encode())
 
     def do_GET(self):
@@ -16304,7 +16383,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(401, {"error": "unauthorized"})
         if not session_id or not re.fullmatch(r"[0-9a-f]{32,400}", token):
             return self.json(400, {"error": "invalid token"})
-        target = {"token": token, "sandbox": bool(fields.get("sandbox")), "topic": push_topic(fields.get("topic"), "")}
+        target = {"token": token, "sandbox": bool(fields.get("sandbox")), "topic": push_topic(fields.get("topic"), ""),
+                  "device": key_device(header)}
         with live_lock:
             entry = live.get(session_id)
             # One the Mac started is already keeping its steps, and a second device adds itself to it.
@@ -16455,16 +16535,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(200, {"url": url, "device": device, "token": token, "bots": bots})
         if path == "/pair/claim":
             fields = json.loads(self.body(4096) or b"{}")
+            if not isinstance(fields, dict) or not isinstance(fields.get("device"), dict):
+                # An app from before device keys, which would need every bot's own. Refused before the code is spent.
+                return self.json(426, {"error": {"message": "This version of Hermit is too old to pair. Update it, then use the same code."}})
             claimed = claim_pair_code(str(fields.get("code") or ""))
             if claimed is None:
                 return self.json(401, {"error": {"message": "That code didn't work. Ask your bot for a new one."}})
-            if isinstance(fields.get("device"), dict):
-                # An app that names itself gets a key of its own, and no profile keys at all.
-                device, token = new_device(str(fields["device"].get("name") or ""))
-                announce_device(device)
-                claimed = {"url": claimed["url"], "device": device, "token": token,
-                           "bots": [{"profile": bot["profile"]} for bot in claimed["bots"]]}
-            return self.json(200, claimed)
+            device, token = new_device(str(fields["device"].get("name") or ""))
+            announce_device(device)
+            return self.json(200, {"url": claimed["url"], "device": device, "token": token,
+                                   "bots": [{"profile": bot["profile"]} for bot in claimed["bots"]]})
         if urlparse(self.path).path.startswith("/hermes/"):
             return self.hermes_proxy()
         if path.startswith("/terminal/"):
@@ -16496,7 +16576,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/access/enroll":
                 # A device paired before device keys existed trades the keys it holds for one of its own.
                 device, token = new_device(str(fields.get("name") or ""))
-                announce_device(device)
+                announce_device(device, moved=True)
                 return self.json(200, {"device": device, "token": token, "bots": [{"profile": name} for name in homes()]})
             if path == "/access/revoke":
                 if not revoke_device(str(fields.get("id") or "")):
@@ -17212,7 +17292,9 @@ class Handler(BaseHTTPRequestHandler):
         ringing = [str(name)[:200] for name in (body.get("ringing_routines") or [])][:200]
         # What starts a Live Activity on this install by push. Absent when Live Activities are off there.
         live_token = str(body.get("live_token") or "")
-        entry = {"token": token, "sandbox": bool(body.get("sandbox")), "muted": muted,
+        # Whose key registered it, so removing that device ends its notifications too.
+        device = key_device(header)
+        entry = {"token": token, "sandbox": bool(body.get("sandbox")), "muted": muted, **({"device": device} if device else {}),
                  "topic": push_topic(body.get("topic"), ""),
                  "muted_routines": muted_routines, "muted_until": muted_until,
                  "rings": bool(body.get("rings")), "ringing_routines": ringing,
@@ -17269,6 +17351,7 @@ if __name__ == "__main__":
     os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
     sys.stdout, sys.stderr = Stamped(sys.stdout), Stamped(sys.stderr)
     settle_mail_allowance()
+    start_noting_shared_keys()
     threading.Thread(target=udp_loop, daemon=True).start()
     threading.Thread(target=cleanup_loop, daemon=True).start()
     threading.Thread(target=feed_loop, daemon=True).start()
