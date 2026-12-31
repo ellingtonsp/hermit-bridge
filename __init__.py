@@ -70,6 +70,19 @@ COPY_GUIDE = (
     "don't know `copy`."
 )
 
+# Nothing wakes a bot up after its reply, so "I'll check back tomorrow" was often said with nothing behind it.
+# A job reaches the phone only through the Bot Chat: its default from the app is a note nobody is told about.
+PROMISE_GUIDE = (
+    " Nothing brings you back to this chat by itself once you've replied. So never say you'll do something later, such as "
+    "check back, follow up, keep an eye on something or let the user know, unless you've set it up in this same turn. When the "
+    "user asks for that, schedule it with cronjob_manage before you reply: a one-off for a set time, or a repeating check with a "
+    "repeat count when it waits on something happening. Set deliver to 'bot-chat', or the user never hears. Write a prompt that "
+    "stands on its own, with the names and links it needs, and have it reply exactly [SILENT] while there's nothing to tell. "
+    "Then say when you'll be back. Something already running that reports here when it finishes counts as set up. A step that's "
+    "the user's own to take on a day is a card with due, not a job. If the user didn't ask for a later check, don't schedule "
+    "one and don't promise one: offer it in a few words, or leave it out."
+)
+
 # A routine's output comes to the bot as a turn the person never sees. Only the bot's reply is shown, so a
 # picture in that output reaches the phone only if the reply names it again.
 MEDIA_LINE = re.compile(r"(?m)^\s*[`\"'*_]{0,3}MEDIA:\s*[`\"']?(?:~/|/)")
@@ -2083,7 +2096,7 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         _emit(type="app_turn", session=session_id)
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
         return {"context": PHONE_GUIDE + ("" if _integrations().get("infoCards") is False else CARD_GUIDE)
-                + (COPY_GUIDE if apps_can("copy") else "") + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
+                + PROMISE_GUIDE + (COPY_GUIDE if apps_can("copy") else "") + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
                 + (VOICE_GUIDE if on_call else "") + decision_context(session_id)}
     if routine_name(user_message):
         # A routine's output: shown as a card unless that's switched off, and its pictures passed on.
