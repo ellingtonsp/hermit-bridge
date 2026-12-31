@@ -63,6 +63,13 @@ PHONE_GUIDE = (
     "or the pictures never reach the phone."
 )
 
+# Left out while any copy of the app is too old for it (see apps_can).
+COPY_GUIDE = (
+    " When you write words the user will paste somewhere themselves, such as a LinkedIn message, show them on a card with a "
+    "copy button (an action with `copy`, the same text as body) instead of a code block. Look hermes_card up again if you "
+    "don't know `copy`."
+)
+
 # A routine's output comes to the bot as a turn the person never sees. Only the bot's reply is shown, so a
 # picture in that output reaches the phone only if the reply names it again.
 MEDIA_LINE = re.compile(r"(?m)^\s*[`\"'*_]{0,3}MEDIA:\s*[`\"']?(?:~/|/)")
@@ -326,6 +333,12 @@ SCHEMA = {
                         "style": {"type": "string", "enum": ["primary", "secondary", "option"]},
                         "message": {"type": "string", "description": "Sent to you as the user's reply when tapped."},
                         "url": {"type": "string", "description": "https link to open instead of replying."},
+                        "copy": {"type": "string", "description": (
+                            "Instead of a message, put this exact text on the user's clipboard when tapped. For words "
+                            "they paste somewhere themselves, such as a LinkedIn message or post, in place of a code "
+                            "block. Plain text, at most 4000 characters, and the same words shown in body or a text "
+                            "block, so they've read what they copy. It never reaches you or answers the card. Not with "
+                            "message, url, call or solo, and not on Mail or Messages cards, which have buttons of their own.")},
                         "call": {"type": "string", "description": (
                             "Instead of a message, run one of your connector tools directly when tapped, with no turn of "
                             "yours in between: its exact tool name, such as mcp__notion__notion_update_page. Only "
@@ -481,6 +494,40 @@ def _browser(raw):
     return browser
 
 
+def build_copy(raw, label, app) -> str | None:
+    """The exact text a button puts on the clipboard, never trimmed or shortened, or None when it copies nothing."""
+    text = raw.get("copy")
+    if text in (None, ""):
+        return None
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError(f"copy on action {label!r} must be the text to copy")
+    if mixed := [key for key in ("message", "url", "call", "solo") if raw.get(key)]:
+        raise ValueError(f"action {label!r} copies text, so it can't also have {' or '.join(mixed)}: use a separate button")
+    if raw.get("style") == "option":
+        raise ValueError(f"action {label!r} copies text, so it can't be an option: use style primary or secondary")
+    if app.lower() in ("mail", "email", "gmail", "messages"):
+        raise ValueError(f"{app} cards have their own buttons, so leave copy out")
+    if len(text) > MAX_TEXT:
+        raise ValueError(f"copy on action {label!r} is {len(text)} characters and the most is {MAX_TEXT}: shorten the "
+                         "text, or split it over two cards")
+    return text
+
+
+MARKDOWN_LINK = re.compile(r"!?\[([^\]\n]*)\]\([^)\n]*\)")
+
+
+def check_copies(card) -> None:
+    """What's copied has to be what the owner read, so it's looked for in the finished card, apart from spacing. A
+    markdown link in the body shows only its words, so its address doesn't count as shown."""
+    words = lambda text: " ".join(text.split())
+    shown = [words(MARKDOWN_LINK.sub(r"\1", card.get("body") or ""))]
+    shown += [words(block.get("text") or "") for block in card.get("blocks") or [] if block.get("type") == "text"]
+    for action in card.get("actions") or []:
+        if "copy" in action and not any(words(action["copy"]) in text for text in shown):
+            raise ValueError(f"the text action {action['label']!r} copies isn't shown on the card: put the same words in "
+                             "body or a text block, with any link written out as its address")
+
+
 def build_card(args):
     """Returns a clean card, or raises ValueError with a message the model can act on."""
     if not isinstance(args, dict):
@@ -539,7 +586,10 @@ def build_card(args):
         message, link, call = _text(raw.get("message")), _https(raw.get("url")), build_call(raw)
         if raw.get("url") and not link:
             raise ValueError(f"action {action['label']!r} needs an https url")
-        if not message and not link and not call:
+        copy = build_copy(raw, action["label"], app)
+        if copy:
+            action["copy"] = copy
+        if not message and not link and not call and not copy:
             # A button with only a label answers with its label, as "Discard" means discard. Refusing it once made
             # a bot leave every button off its drafts, so they couldn't be sent and never waited on the owner.
             message = action["label"]
@@ -566,6 +616,7 @@ def build_card(args):
         card["actions"] = actions
     if (blocks := build_blocks(args.get("blocks"))):
         card["blocks"] = blocks
+    check_copies(card)
     if args.get("info") is True:
         # A question, a draft to send and a page to type into wait on the owner whatever the bot calls them.
         # Dropped quietly: refusing cost a model a second try for a card that was otherwise right.
@@ -1362,6 +1413,28 @@ def decision_context(session_id):
         + (" One with waits_until is put off until that day: don't raise it before then." if any(r.get("held") for r in records[:12]) else "")) + told
 
 
+# Every copy of the app that gets notifications, and what each says it can do, kept by the bridge.
+APP_DEVICES = Path.home() / ".hermes" / "app-bridge" / "devices.json"
+
+
+def apps_can(feature: str) -> bool:
+    """Whether every copy of the app the bridge knows can do this. A card shows on all of them, so one that can't is
+    enough for no, and so is knowing of none."""
+    try:
+        devices = json.loads(APP_DEVICES.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(devices, list) and bool(devices) and all(
+        isinstance(d, dict) and isinstance(d.get("can"), list) and feature in d["can"] for d in devices)
+
+
+def require_copy(card) -> None:
+    if any("copy" in action for action in card.get("actions") or []) and not apps_can("copy"):
+        raise ValueError("a copy button would do nothing on at least one of the user's devices, whose Hermit app is too old for "
+                         "it. Send the card without it, put the text in a code block in your reply, and don't try copy again in "
+                         "this chat")
+
+
 def handle(args, session_id=None, **_kwargs):
     try:
         if isinstance(args, dict) and _text(args.get("kind")):
@@ -1369,6 +1442,7 @@ def handle(args, session_id=None, **_kwargs):
             filled = expand_kind(_text(args["kind"]).lower(), args.get("data"))
             args = {**filled, **{k: v for k, v in args.items() if k not in ("kind", "data")}}
         card = build_card(args)
+        require_copy(card)
         if scheduled_run(session_id):
             return json.dumps({"card": card, "shown": False, "note": SCHEDULED_NOTE})
         if session_id:
@@ -1438,6 +1512,7 @@ def handle_kind(args, **_kwargs):
         sample = args.get("sample") if isinstance(args.get("sample"), dict) else {}
         # The preview goes through exactly what a real card will, so a kind that saves is a kind that shows.
         preview = build_card(fill(template, sample))
+        require_copy(preview)
         kind = {key: template[key] for key in KIND_KEYS if key in template}
         kind["description"] = _short(args.get("description")) or ""
         kind["sample"] = sample
@@ -2009,7 +2084,7 @@ def on_pre_llm_call(user_message=None, session_id=None, conversation_history=Non
         _emit(type="app_turn", session=session_id)
         on_call = user_message.rstrip(" \n").endswith(APP_MARKER * 2)
         return {"context": PHONE_GUIDE + ("" if _integrations().get("infoCards") is False else CARD_GUIDE)
-                + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
+                + (COPY_GUIDE if apps_can("copy") else "") + (BROWSER_GUIDE if on_bot_browser() else "") + kinds_guide()
                 + (VOICE_GUIDE if on_call else "") + decision_context(session_id)}
     if routine_name(user_message):
         # A routine's output: shown as a card unless that's switched off, and its pictures passed on.

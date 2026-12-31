@@ -16929,6 +16929,8 @@ class Handler(BaseHTTPRequestHandler):
                  "topic": push_topic(body.get("topic"), ""),
                  "muted_routines": muted_routines, "muted_until": muted_until,
                  "rings": bool(body.get("rings")), "ringing_routines": ringing,
+                 # What this version of the app can do, which the plugin reads before a card relies on it.
+                 "can": [name for name in (body.get("can") or [])[:20] if isinstance(name, str) and re.fullmatch(r"[a-z-]{1,24}", name)],
                  **({"voip_token": voip_token} if re.fullmatch(r"[0-9a-f]{32,200}", voip_token) else {}),
                  **({"live_token": live_token} if re.fullmatch(r"[0-9a-f]{32,400}", live_token) else {}),
                  **({"push_key": push_key} if re.fullmatch(r"[A-Za-z0-9+/]{43}=", push_key) else {})}
