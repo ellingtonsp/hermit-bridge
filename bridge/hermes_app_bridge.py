@@ -9322,15 +9322,16 @@ def inbox_mark(profile: str, session_id: str, unread: bool) -> None:
 INBOX_CLOSED_KEPT = 1000
 
 
-def inbox_close(profile: str, session_id: str, card: str, how: str, label: str | None = None) -> None:
+def inbox_close(profile: str, session_id: str, card: str, how: str, label: str | None = None, why: str = "") -> None:
     """You answered or dismissed a card in the app, so it stops waiting everywhere. With what was chosen, the card
-    shows it in its own chat too, answered from a project page or another device."""
+    shows it in its own chat too, answered from a project page or another device. `why` is your reason for
+    dismissing one, which its bot is told."""
     home = homes().get(profile)
     if home and ((home / "state.db").exists() or str(card).startswith("decision:")):
         decisions = DecisionStore(home)
         decisions.sync(home, session_id)
         try:
-            decisions.close(session_id, card, how, label or ("Not needed" if how == "dismissed" else "Answered"))
+            decisions.close(session_id, card, how, label or ("Not needed" if how == "dismissed" else "Answered"), why)
         except ValueError:
             if str(card).startswith("decision:"):
                 raise
@@ -9377,6 +9378,12 @@ def card_answers(profile: str, session_id: str) -> dict:
         decisions.sync(home, session_id)
         found.update(decisions.answers(session_id))
     return found
+
+
+def card_history(profile: str, session_id: str) -> dict:
+    """Why a chat's cards changed, were replaced or were dismissed. Read after `card_answers`, which catches up first."""
+    home = homes().get(profile)
+    return DecisionStore(home).history(session_id) if home and (home / "hermit/decisions.sqlite3").exists() else {}
 
 
 def badge_count() -> int:
@@ -15566,7 +15573,7 @@ class Handler(BaseHTTPRequestHandler):
             profile, session = (asked.get("profile") or [""])[0], (asked.get("session") or [""])[0]
             if profile not in homes() or not session:
                 return self.json(400, {"error": {"message": "Which chat?"}})
-            return self.json(200, {"answers": card_answers(profile, session)})
+            return self.json(200, {"answers": card_answers(profile, session), "history": card_history(profile, session)})
         if url.path == "/cards/solo":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
@@ -15706,7 +15713,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(400, {"error": {"message": "Which card?"}})
                 label = " ".join(str(fields.get("label") or "").split())[:60] or None
                 inbox_close(fields["profile"], str(fields["session"]), str(fields["card"]),
-                            "dismissed" if fields.get("dismissed") is True else "answered", label)
+                            "dismissed" if fields.get("dismissed") is True else "answered", label,
+                            fields.get("why") or "")
                 return self.json(200, {})
             if path == "/inbox/move":
                 if not (str(fields.get("card") or "").isdigit() or str(fields.get("card") or "").startswith("decision:")):

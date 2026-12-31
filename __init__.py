@@ -299,6 +299,9 @@ SCHEMA = {
                 "For a card you'll update later, such as a deploy, a delivery or a long job: a short id like "
                 "deploy-142. Sending another card with the same id in this chat replaces the earlier one in place, "
                 "so give it the full new state, not only what changed.")},
+            "change": {"type": "string", "description": (
+                "When you send a card again under the same id and it asks the user something: what changed and why, in "
+                "one short plain sentence, such as 'Dana moved the date to Friday'. They see it on the card.")},
             "subject": {"type": "string", "description": (
                 "What the card is about, in two to four plain words, such as Tokyo trip, Contoso renewal or "
                 "Checkout outage. Use the same words every time the same thing comes up, in any chat and from any "
@@ -1291,13 +1294,13 @@ DECISION_SCHEMA = {
     "description": "Manage durable cards in this session, including after compaction. List open decisions before "
                    "asking again. Get a card by its token. Clear a request that is no longer needed, or supersede "
                    "it with another open decision. These operations never execute the proposed action. "
-                   "Update a card with hermes_card using its same id. Closed decisions cannot be reopened; "
+                   "Update a card with hermes_card using its same id, and say why in its `change`. Closed decisions cannot be reopened; "
                    "use a new id for a genuinely new request.",
     "parameters": {"type": "object", "properties": {
         "action": {"type": "string", "enum": ["list", "get", "clear", "supersede"]},
         "token": {"type": "string", "description": "Exact decision token returned by list/get/hermes_card."},
         "replacement": {"type": "string", "description": "Token of a different open replacement."},
-        "reason": {"type": "string", "description": "Why the request no longer needs an answer."},
+        "reason": {"type": "string", "description": "Why the request no longer needs an answer, in one short plain sentence. The user sees it on the card."},
         "state": {"type": "string", "enum": ["open", "all"]}
     }, "required": ["action"]}
 }
@@ -1335,21 +1338,28 @@ def handle_decision(args, session_id=None, **_kwargs):
         return json.dumps({"error": str(exc)})
 
 
+TURNED_DOWN_DAYS = 14
+
+
 def decision_context(session_id):
     # A compact inventory, not copies of every payload in every model turn. Full cards are fetched on demand.
     if not session_id or not (_bot_home() / "hermit/decisions.sqlite3").exists():
         return ""
     store = _decision_store()
+    # The user's own reasons, so a bot doesn't bring back what they turned down.
+    refused = store.turned_down(session_id, time.time() - TURNED_DOWN_DAYS * 86400)[:5]
+    told = ("\nThe user dismissed these cards and said why: " + json.dumps(refused, ensure_ascii=False) + " Take it into "
+            "account, and don't ask the same again unless that has changed.") if refused else ""
     records = [r for r in store.list(session_id) if r["state"] in ("open", "working", "uncertain")]
     if not records:
-        return ""
+        return told
     short = [{"token": r["token"], "state": r["state"], "title": str(r["card"].get("title", ""))[:100],
               **({"waits_until": r["due"]} if r.get("held") else {})} for r in records[:12]]
     return "\nOutstanding decisions (persist through compaction): " + json.dumps(short) + (
         " Use hermit_decision to retrieve details or list the rest; update the same id instead of asking twice. "
         "Do not treat a card as answered merely because it disappeared from conversation history. "
         "For working or uncertain outcomes, check what happened before proposing any retry."
-        + (" One with waits_until is put off until that day: don't raise it before then." if any(r.get("held") for r in records[:12]) else ""))
+        + (" One with waits_until is put off until that day: don't raise it before then." if any(r.get("held") for r in records[:12]) else "")) + told
 
 
 def handle(args, session_id=None, **_kwargs):
@@ -1362,10 +1372,14 @@ def handle(args, session_id=None, **_kwargs):
         if scheduled_run(session_id):
             return json.dumps({"card": card, "shown": False, "note": SCHEDULED_NOTE})
         if session_id:
-            card = _decision_store().publish(session_id, card)
+            card = _decision_store().publish(session_id, card, _text(args.get("change")) or "")
+        # A question that changed without a word leaves the user to spot the difference.
+        silent = card.get("decision", {}).get("state") == "open" and card["decision"]["revision"] > 1 and not _text(args.get("change"))
         return json.dumps({"card": card, "shown": True,
                            "note": "The user can see this card. Don't repeat what's on it. Reply in one short "
-                                   "sentence at most, or only with what isn't on the card."})
+                                   "sentence at most, or only with what isn't on the card."
+                                   + (" You changed a card they may have read: say what changed in that sentence, and "
+                                      "next time put it in `change`." if silent else "")})
     except (ValueError, OSError, sqlite3.Error) as exc:
         return json.dumps({"error": str(exc)})
 

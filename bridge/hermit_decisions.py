@@ -21,7 +21,7 @@ TRANSCRIPT_DAYS = 6  # a card known only from the chat is let go after a week
 
 
 # Raise the version with any change to the tables.
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS identity (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS decisions (
@@ -43,9 +43,19 @@ CREATE TABLE IF NOT EXISTS claims (session TEXT NOT NULL, id TEXT NOT NULL,
     revision INTEGER NOT NULL, label TEXT NOT NULL, PRIMARY KEY(session,id,revision));
 CREATE TABLE IF NOT EXISTS moves (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
     was TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session,id));
+CREATE TABLE IF NOT EXISTS notes (session TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+    kind TEXT NOT NULL, text TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY(session,id,revision,kind));
 CREATE TABLE IF NOT EXISTS told (session TEXT NOT NULL, id TEXT NOT NULL, day TEXT NOT NULL,
     PRIMARY KEY(session,id));
 '''
+
+
+WHY = 200  # characters of a reason worth keeping
+
+
+def said(text):
+    """A reason as one short line, or '' for anything else."""
+    return ' '.join(text.split())[:WHY] if isinstance(text, str) else ''
 
 
 def day_of(value):
@@ -214,7 +224,7 @@ class DecisionStore:
                 found.append(self._record(db, row, now))
             return found
 
-    def _put(self, db, session, card, stamp, managed, row_id=None):
+    def _put(self, db, session, card, stamp, managed, row_id=None, why=''):
         if not session or not isinstance(card, dict) or not card.get('app') or not card.get('title'):
             raise ValueError('A session and complete card are required')
         payload = canonical(card)
@@ -248,14 +258,24 @@ class DecisionStore:
         if row_id is not None:
             db.execute('INSERT OR IGNORE INTO aliases VALUES (?,?,?,?)', (session, str(row_id), ident, revision))
         row = db.execute('SELECT * FROM decisions WHERE session=? AND id=?', (session, ident)).fetchone()
+        # Not on a first version, which changed nothing, nor on an old one sent again, which isn't the one showing.
+        if why and 1 < revision == row['revision']:
+            self._note(db, row, 'revised', why)
         return self._card(db, row)
 
-    def publish(self, session, card):
+    def _note(self, db, row, kind, text):
+        # Said once: a repeat of the same request, or of the same tap, doesn't rewrite it.
+        if text := said(text):
+            db.execute('INSERT OR IGNORE INTO notes VALUES (?,?,?,?,?,?)',
+                       (row['session'], row['id'], row['revision'], kind, text, time.time()))
+
+    def publish(self, session, card, why=''):
+        """`why` is what changed since the version before, in the bot's words. It's kept beside the card, not in it."""
         with self.db() as db:
             # Give anonymous cards a stable id in the payload, so all display surfaces can deduplicate them.
             card = dict(card)
             card.setdefault('id', 'auto-' + hashlib.sha256(canonical(card).encode()).hexdigest()[:32])
-            return self._put(db, session, card, time.time(), True)
+            return self._put(db, session, card, time.time(), True, why=why)
 
     def ingest(self, session, row_id, card, stamp):
         with self.db() as db:
@@ -324,11 +344,15 @@ class DecisionStore:
         db.execute('UPDATE revisions SET state=? WHERE session=? AND id=? AND revision=?',
                    (state, row['session'], row['id'], row['revision']))
 
-    def close(self, session, ref, state, reason):
+    def close(self, session, ref, state, reason, why=''):
+        """`why` is the owner's own reason for dismissing it, beside the `reason` every device shows as the answer."""
         if state not in TERMINAL - {'superseded'}:
             raise ValueError('Invalid decision state')
         with self.db() as db:
-            self._close(db, self._resolve(db, session, ref), state, reason)
+            row = self._resolve(db, session, ref)
+            self._close(db, row, state, reason)
+            if state == 'dismissed':
+                self._note(db, row, 'dismissed', why)
 
     def dismiss(self, session, refs):
         """Closes the cards put away in the app, all at once. One that's unknown, already settled, being handled or
@@ -375,6 +399,50 @@ class DecisionStore:
             if len(matches) != 1:
                 raise ValueError('The action is missing or ambiguous')
             return card, matches[0]
+
+    def turned_down(self, session, since):
+        """What the owner dismissed here and said why, latest first."""
+        with self.db(write=False) as db:
+            rows = db.execute("SELECT n.text,v.payload FROM notes n JOIN revisions v ON v.session=n.session AND v.id=n.id "
+                              "AND v.revision=n.revision WHERE n.session=? AND n.kind='dismissed' AND n.at>? "
+                              "ORDER BY n.at DESC", (session, since)).fetchall()
+            return [{'title': str(json.loads(row['payload']).get('title', ''))[:100], 'why': row['text']} for row in rows]
+
+    def history(self, session):
+        """Why cards changed and how they closed, for those with something to say, by every name the app may know
+        the version showing by."""
+        with self.db(write=False) as db:
+            changes, whys = {}, {}
+            for note in db.execute('SELECT * FROM notes WHERE session=? ORDER BY at DESC', (session,)).fetchall():
+                if note['kind'] == 'revised':
+                    changes.setdefault(note['id'], []).append({'at': note['at'], 'why': note['text']})
+                else:
+                    whys[note['id'], note['revision']] = note['text']
+            found = {}
+            for row in db.execute('SELECT * FROM decisions WHERE session=?', (session,)).fetchall():
+                closed = None
+                if row['state'] in ('dismissed', 'superseded'):
+                    # Anything but the owner's own "Not needed" is the reason it was closed with.
+                    why = whys.get((row['id'], row['revision'])) or (row['reason'] if row['reason'] != DONE['dismissed'] else '')
+                    if why:
+                        closed = {'how': 'replaced' if row['state'] == 'superseded' else
+                                  'dismissed' if row['reason'] == DONE['dismissed'] else 'closed', 'why': why, 'at': row['updated']}
+                        if row['replacement'] and (next_card := self._latest(db, session, row['replacement'])):
+                            closed['next'] = next_card
+                if not closed and row['id'] not in changes:
+                    continue
+                entry = {'changes': changes.get(row['id'], []), **({'closed': closed} if closed else {})}
+                names = [self.token(row['id'], row['revision'], session)]
+                names += [str(a[0]) for a in db.execute('SELECT row_id FROM aliases WHERE session=? AND id=? AND revision=?',
+                                                        (session, row['id'], row['revision']))]
+                found.update(dict.fromkeys(names, entry))
+            return found
+
+    def _latest(self, db, session, token):
+        """The card a token names, by its version now: a replacement can change after it took over."""
+        ident = str(token).split(':')[2:3]
+        row = db.execute('SELECT id,revision FROM decisions WHERE session=? AND id=?', (session, *ident)).fetchone() if ident else None
+        return self.token(row['id'], row['revision'], session) if row else None
 
     def answers(self, session):
         with self.db(write=False) as db:

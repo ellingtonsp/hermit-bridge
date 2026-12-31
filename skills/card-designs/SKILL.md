@@ -160,7 +160,8 @@ A card shows the data it was sent with. To keep one current:
 
 - Give it an `id` (for example `pipeline` or `deploy-241`) and a **Refresh** button whose `message` asks you
   to send it again. When asked, fetch the data again and send the card with the same `id`: it updates in
-  place instead of adding a new card.
+  place instead of adding a new card. If the card asks something, say what changed in `change`, in one short
+  sentence: the user sees it on the card.
 - For a card the user wants on a schedule, such as a morning brief, make a routine that sends it.
 - For something that changes every few seconds, use the status bar or a mini app instead.
 
