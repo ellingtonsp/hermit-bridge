@@ -528,7 +528,9 @@ def load_access() -> dict:
     devices = saved.get("devices") if isinstance(saved.get("devices"), dict) else {}
     return {"devices": {name: entry for name, entry in devices.items() if isinstance(entry, dict)},
             # Once on, the profile keys stop working here, and only device keys open the bridge.
-            "only": saved.get("only") is True}
+            "only": saved.get("only") is True,
+            # Whether the devices from before sending took an allowance have been given it.
+            "mailSettled": saved.get("mailSettled") is True}
 
 
 def save_access(state: dict) -> None:
@@ -552,7 +554,7 @@ def new_device(name: str) -> tuple[str, str]:
         # The oldest go when there are too many, so the list can't grow for ever. A device allowed the terminal
         # or the computer never goes this way, and nor does this new one: pairing codes are easy to come by, and
         # enough new devices used to push the owner's phone out and leave nobody allowed.
-        held = {item for item, entry in state["devices"].items() if holds_allowance(entry, "computer")} | {device}
+        held = {item for item, entry in state["devices"].items() if holds_allowance(entry, "mail")} | {device}
         newest = sorted((item for item in state["devices"].items() if item[0] not in held),
                         key=lambda item: float(item[1].get("seen") or 0), reverse=True)
         kept = {item for item, _ in newest[:max(0, DEVICES_KEPT - len(held))]} | held
@@ -591,20 +593,24 @@ def devices_view(header: str | None) -> dict:
     mine = device_for(token) if token.startswith(DEVICE_PREFIX) else None
     state = load_access()
     return {"only": state["only"], "terminalApproving": can_approve(mine, "terminal"),
-            "computerApproving": can_approve(mine, "computer"), "devices": [
+            "computerApproving": can_approve(mine, "computer"), "mailApproving": can_approve(mine, "mail"), "devices": [
         {"id": device, "name": entry.get("name"), "made": entry.get("made"), "seen": entry.get("seen"), "this": device == mine,
-         "terminal": entry.get("terminal") is True, "computer": holds_allowance(entry, "computer")}
+         "terminal": entry.get("terminal") is True, "computer": holds_allowance(entry, "computer"),
+         "mail": holds_allowance(entry, "mail")}
         for device, entry in sorted(state["devices"].items(), key=lambda item: -float(item[1].get("seen") or 0))]}
 
 
 # What a device may do only once it's allowed, and the command that allows the first one. "computer" is the
 # screen, the bot browser, saved logins, and turning on what Hermit watches. A shell reaches all of that anyway,
-# so a device allowed the terminal has it too, but not the other way round.
-ALLOWANCES = {"terminal": "hermes hermit setup --terminal", "computer": "hermes hermit setup --computer"}
+# so a device allowed the terminal has it too, but not the other way round. "mail" is sending email and making
+# calendar events as the owner, which the computer's browser and screen reach as well.
+ALLOWANCES = {"terminal": "hermes hermit setup --terminal", "computer": "hermes hermit setup --computer",
+              "mail": "hermes hermit setup --mail"}
+BRINGS = {"terminal": ("terminal",), "computer": ("terminal", "computer"), "mail": ("terminal", "computer", "mail")}
 
 
 def holds_allowance(entry: dict, what: str) -> bool:
-    return entry.get("terminal") is True or entry.get(what) is True
+    return any(entry.get(name) is True for name in BRINGS[what])
 
 
 def allowed_devices(what: str) -> set[str]:
@@ -621,6 +627,25 @@ def can_approve(device: str | None, what: str) -> bool:
     allow itself, which let any device do it whenever none was allowed: before the owner got to it, or once
     the allowed ones had gone. The first is now chosen at the computer, by `allow_device_here`."""
     return device is not None and device in allowed_devices(what)
+
+
+def settle_mail_allowance() -> None:
+    """Once, as the bridge first starts with this: every device that already has a key could send, so it keeps that.
+    Those paired later start without it. On a new install there are none, and the first is chosen at the computer."""
+    with access_lock:
+        try:
+            if ACCESS.exists():
+                read_json(ACCESS)
+        except (OSError, ValueError):
+            return  # unreadable for now, so nothing is decided from it
+        state = load_access()
+        if state["mailSettled"]:
+            return
+        for entry in state["devices"].values():
+            entry["mail"] = True
+        state["mailSettled"] = True
+        save_access(state)
+    print(f"access: sending kept for {len(state['devices'])} devices", flush=True)
 
 
 def allow_device_here(device: str, what: str) -> str:
@@ -644,7 +669,7 @@ def set_allowance(asking: str, device: str, on: bool, what: str) -> None:
             raise PermissionError(allowance_refusal(what))
         if asking not in allowed:
             raise PermissionError("Allow the terminal from a device it's already allowed on." if what == "terminal"
-                                  else "Allow the computer from a device that already has it.")
+                                  else f"Allow {'the computer' if what == 'computer' else 'sending'} from a device that already has it.")
         if device not in state["devices"]:
             raise KeyError(device)
         if on:
@@ -662,10 +687,10 @@ def allowance_refusal(what: str) -> str:
             return f"No device may use the terminal yet. On your {host_word()}, run: {ALLOWANCES[what]}"
         return "Allow the terminal on this device in Settings, under Devices."
     command = f"On your {host_word()}, run: {ALLOWANCES[what]}"
+    refused = f"This device isn't allowed to {'send mail or invites' if what == 'mail' else f'use your {host_word()}'} yet."
     if not allowed_devices(what):
-        return f"This device isn't allowed to use your {host_word()} yet. {command}"
-    return (f"This device isn't allowed to use your {host_word()} yet. Allow it on a device that is, in Settings, under "
-            f"Devices. Or {command[0].lower()}{command[1:]}")
+        return f"{refused} {command}"
+    return f"{refused} Allow it on a device that is, in Settings, under Devices. Or {command[0].lower()}{command[1:]}"
 
 
 def key_device(header: str | None) -> str | None:
@@ -680,6 +705,15 @@ def computer_refusal(header: str | None, thing: str) -> str | None:
     if device is None:
         return f"{thing} needs this device's own key."
     return None if device in allowed_devices("computer") else allowance_refusal("computer")
+
+
+def sending_refusal(header: str | None) -> str | None:
+    """Why this caller can't send as the owner, or None when its device is allowed to. Every way to send an email or
+    make a calendar event through the bridge asks this first."""
+    device = key_device(header)
+    if device is None:
+        return "Sending needs this device's own key. Give it one in Settings, under Devices."
+    return None if device in allowed_devices("mail") else allowance_refusal("mail")
 
 
 def client_locked(client: str, now: float | None = None) -> bool:
@@ -16194,6 +16228,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body(MAX_MAIL_BODY * 2)
         if not authorized(header):
             return self.json(401, {"error": "unauthorized"})
+        if refusal := sending_refusal(header):
+            return self.json(403, {"error": {"message": refusal}})
         try:
             self.json(200, send_mail(json.loads(data)))
         except json.JSONDecodeError:
@@ -16208,6 +16244,8 @@ class Handler(BaseHTTPRequestHandler):
         data = self.body(MAX_MAIL_BODY)
         if not authorized(header):
             return self.json(401, {"error": "unauthorized"})
+        if refusal := sending_refusal(header):
+            return self.json(403, {"error": {"message": refusal}})
         try:
             self.json(200, send_invite(json.loads(data)))
         except json.JSONDecodeError:
@@ -16333,7 +16371,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.hermes_proxy()
         if path.startswith("/terminal/"):
             return self.terminal_action(path, header)
-        if path in ("/access/terminal", "/access/computer"):
+        if path in ("/access/terminal", "/access/computer", "/access/mail"):
             data = self.body(4096)
             asking = key_device(header)
             if asking is None:
@@ -16724,6 +16762,9 @@ class Handler(BaseHTTPRequestHandler):
             if fields.get("question"):
                 return self.guarded(lambda: (answer_question(fields), subject_view(str(fields.get("name") or "")))[1])
             if isinstance(fields.get("draft"), dict):
+                # Turning one down is any key's to do. Sending it goes out as the owner.
+                if fields["draft"].get("do") == "send" and (refusal := sending_refusal(header)):
+                    return self.json(403, {"error": {"message": refusal}})
                 return self.guarded(lambda: (answer_draft(fields), subject_view(str(fields.get("name") or "")))[1])
             if isinstance(fields.get("step"), dict):
                 return self.guarded(lambda: (act_step(fields), subject_view(str(fields.get("name") or "")))[1])
@@ -17129,6 +17170,7 @@ if __name__ == "__main__":
     # That Python has none of the bridge's packages, so the bridge died mid-request and launchd restarted it.
     os.environ.setdefault("HERMES_DISABLE_LAZY_INSTALLS", "1")
     sys.stdout, sys.stderr = Stamped(sys.stdout), Stamped(sys.stderr)
+    settle_mail_allowance()
     threading.Thread(target=udp_loop, daemon=True).start()
     threading.Thread(target=cleanup_loop, daemon=True).start()
     threading.Thread(target=feed_loop, daemon=True).start()

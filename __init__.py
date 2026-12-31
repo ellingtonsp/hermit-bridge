@@ -2107,6 +2107,7 @@ def _setup_arguments(parser):
     parser.add_argument("--terminal", action="store_true", help="choose the first device allowed the terminal")
     parser.add_argument("--computer", action="store_true",
                         help="choose the first device allowed the screen, bot browser and saved logins")
+    parser.add_argument("--mail", action="store_true", help="choose the first device allowed to send mail and invites")
     parser.add_argument("--proxy-allow", action="append", metavar="EMAIL", help="who may pair once your sign-in proxy signs them in")
     parser.add_argument("--proxy-jwks", metavar="URL", help="where your proxy publishes its token signing keys")
     parser.add_argument("--proxy-jwt-header", metavar="NAME", help="the header carrying the signed token")
@@ -2135,7 +2136,7 @@ def _run_setup(args):
         flag for flag, on in (("--json", args.json), ("--all", args.all)) if on] if args.action == "checkup" else [
         flag for flag, on in (("--check", args.check), ("--yes", args.yes), ("--no-restart", args.no_restart),
                               ("--terminal", getattr(args, "terminal", False)),
-                              ("--computer", getattr(args, "computer", False))) if on
+                              ("--computer", getattr(args, "computer", False)), ("--mail", getattr(args, "mail", False))) if on
     ] + (["--url", args.url] if args.url else []) + _proxy_flags(args)
     python = pathlib.Path.home() / ".hermes/hermes-agent/venv/bin/python3"
     if python.exists():

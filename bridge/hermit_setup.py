@@ -220,22 +220,26 @@ def allow_device(bridge, what: str = "terminal", ask=input, say=print, tty: bool
     if what == "computer":
         say(f"The device you choose can see and use this {HERE}'s screen, the bot browser and your saved logins, and")
         say("choose what Hermit watches.")
+    if what == "mail":
+        say("The device you choose can send the emails and invitations on your cards, from your Google accounts.")
     say("Devices paired with Hermit, most recently seen first:")
     for number, (_, entry) in enumerate(devices, 1):
         seen = time.strftime("%d %b %H:%M", time.localtime(float(entry.get("seen") or 0)))
-        # The terminal reaches everything the computer's allowance covers, so it's said alone.
-        allowed = ", terminal allowed" if entry.get("terminal") is True else ", computer allowed" if entry.get("computer") is True else ""
+        # The terminal reaches everything the computer's allowance covers, and that reaches sending, so the most is said alone.
+        allowed = next((f", {word} allowed" for name, word in (("terminal", "terminal"), ("computer", "computer"), ("mail", "sending"))
+                        if entry.get(name) is True), "")
         say(f"  {number}. {entry.get('name') or 'A device'} (seen {seen}{allowed})")
     try:
-        answer = ask(f"Allow the {what} on which one? Its number, or Return to leave it: ").strip()
+        answer = ask(f"Allow {'sending' if what == 'mail' else f'the {what}'} on which one? Its number, or Return to leave it: ").strip()
     except (EOFError, KeyboardInterrupt):
         answer = ""
     if not answer.isdigit() or not 1 <= int(answer) <= len(devices):
         say("Nothing changed.")
         return 1
     name = bridge.allow_device_here(devices[int(answer) - 1][0], what)
-    say(f"{name} may use the {what}, and may allow it on your other devices in Settings, under Devices.")
-    say("What it opens still has a switch of its own in Settings, under Integrations.")
+    say(f"{name} may {'send' if what == 'mail' else f'use the {what}'}, and may allow it on your other devices in Settings, under Devices.")
+    if what != "mail":
+        say("What it opens still has a switch of its own in Settings, under Integrations.")
     return 0
 
 
@@ -390,6 +394,8 @@ def main() -> int:
                         help="choose the first device allowed the terminal, and change nothing else")
     parser.add_argument("--computer", action="store_true",
                         help="choose the first device allowed the screen, bot browser and saved logins, and change nothing else")
+    parser.add_argument("--mail", action="store_true",
+                        help="choose the first device allowed to send mail and invites, and change nothing else")
     proxy = parser.add_argument_group("pairing through a sign-in proxy, with no code")
     proxy.add_argument("--proxy-allow", action="append", metavar="EMAIL",
                        help="who may pair once your proxy signs them in; repeat it, or use *@your.domain")
@@ -402,9 +408,9 @@ def main() -> int:
                        help="a plain header with the email, such as X-Forwarded-Email; setup makes a secret your proxy adds as well")
     proxy.add_argument("--proxy-off", action="store_true", help="stop pairing through the proxy; codes still work")
     options = parser.parse_args()
-    if options.terminal or options.computer:
+    if options.terminal or options.computer or options.mail:
         import hermes_app_bridge as bridge
-        return allow_device(bridge, "terminal" if options.terminal else "computer")
+        return allow_device(bridge, "terminal" if options.terminal else "computer" if options.computer else "mail")
     public_url = options.url.rstrip("/") if options.url else None
     if public_url and not public_url.startswith("https://"):
         print("Your address has to start with https://.")
