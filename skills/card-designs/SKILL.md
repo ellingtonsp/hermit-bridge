@@ -142,7 +142,7 @@ At most 8, with labels of one or two words. The last `primary` one is the filled
 - `url`: an https link to open.
 - `copy`: exact text to put on the user's clipboard, for words they paste somewhere themselves, such as a
   LinkedIn message. Show the same words in `body` or a `text` block, or the card is refused. It never reaches you or
-  answers the card, and Mail and Messages cards don't take it. If an older Hermit app is in use, it's refused with a
+  answers the card, and Mail and Messages cards don't take it. If the user's Hermit app is too old for it, it's refused with a
   note to use a code block instead.
 - `call`: one of your connector tools, by its exact name (`mcp__notion__...`), with `with` as its arguments,
   for a direct action that needs no thinking: mark done, change a stage, log an entry. It runs without a

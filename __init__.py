@@ -63,7 +63,7 @@ PHONE_GUIDE = (
     "or the pictures never reach the phone."
 )
 
-# Left out while any copy of the app is too old for it (see apps_can).
+# Left out while every copy of the app is too old for it (see apps_can).
 COPY_GUIDE = (
     " When you write words the user will paste somewhere themselves, such as a LinkedIn message, show them on a card with a "
     "copy button (an action with `copy`, the same text as body) instead of a code block. Look hermes_card up again if you "
@@ -1418,20 +1418,19 @@ APP_DEVICES = Path.home() / ".hermes" / "app-bridge" / "devices.json"
 
 
 def apps_can(feature: str) -> bool:
-    """Whether every copy of the app the bridge knows can do this. A card shows on all of them, so one that can't is
-    enough for no, and so is knowing of none."""
+    """Whether any copy of the app the bridge knows can do this. One is enough: asking it of all of them let an old
+    install hold a feature back from the app someone uses, and an older app only ignores what it doesn't know."""
     try:
         devices = json.loads(APP_DEVICES.read_text())
     except (OSError, ValueError):
         return False
-    return isinstance(devices, list) and bool(devices) and all(
+    return isinstance(devices, list) and any(
         isinstance(d, dict) and isinstance(d.get("can"), list) and feature in d["can"] for d in devices)
 
 
 def require_copy(card) -> None:
     if any("copy" in action for action in card.get("actions") or []) and not apps_can("copy"):
-        raise ValueError("a copy button would do nothing on at least one of the user's devices, whose Hermit app is too old for "
-                         "it. Send the card without it, put the text in a code block in your reply, and don't try copy again in "
+        raise ValueError("the user's Hermit app is too old for a copy button, which would do nothing there. Send the card without it, put the text in a code block in your reply, and don't try copy again in "
                          "this chat")
 
 
