@@ -4346,7 +4346,8 @@ Answer with JSON only:
    or bulk mail, announcements, invitations handled by the calendar, or a note that needs nothing back.
  "why": when reply is false, a few words why, such as "a survey sent to every attendee".
  "draft": when reply is true, the reply's body in {owner}'s voice: short, plain, warm and direct, answering what
-   they asked, signed "{first}". Match how {owner} writes in any quoted earlier messages.}}
+   they asked. Match how {owner} writes in any quoted earlier messages, but end with the last sentence: no
+   sign-off or name, since their email signature is added when it's sent.}}
 
 Never invent facts, dates, prices or commitments. When the reply needs one that the email doesn't give, leave a
 short bracketed gap naming it, such as [date] or [price]; never put advice or notes to {first} in the draft."""
@@ -4356,7 +4357,7 @@ owner_names: dict[str, str] = {}
 
 
 def owner_name(account: str) -> str:
-    """The owner's name as their own sent mail gives it, for signing a draft when the email only has the address."""
+    """The owner's name as their own sent mail gives it, for writing as them when the email only has the address."""
     if account not in owner_names:
         try:
             done = run_gog(["gmail", "search", "in:sent", "--account", account, "--max", "10"], timeout=30)
@@ -7090,7 +7091,7 @@ For each open item that an email from {owner}, or time set aside on their own ca
  {{"item": 2, "kind": "mail", "to": "an address from people", "subject": "a few plain words", "body": "the whole message"}},
  {{"item": 3, "kind": "hold", "title": "2 to 6 words", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}}]}}
 
-Mail: "thread" answers or follows up in one of the threads given; without one, "to" is one of the people listed. Write as {owner}: short, plain, warm and direct, signed "{first}", matching how they write in what they wrote before. Say only what the material holds. Never make up a fact, a date, a price, a time or a promise. When it turns on something {owner} hasn't decided or you don't know, leave a short gap in brackets naming it, such as [which hotel] or [price], six words at most, and never a note to {owner}. Use their answers word for word where they settle something.
+Mail: "thread" answers or follows up in one of the threads given; without one, "to" is one of the people listed. Write as {owner}: short, plain, warm and direct, matching how they write in what they wrote before, but end with the last sentence: no sign-off or name, since their email signature is added when it's sent. Say only what the material holds. Never make up a fact, a date, a price, a time or a promise. When it turns on something {owner} hasn't decided or you don't know, leave a short gap in brackets naming it, such as [which hotel] or [price], six words at most, and never a note to {owner}. Use their answers word for word where they settle something.
 Hold: only for work of their own that takes a sitting, such as reading a draft or filling in a form, with a day it has to be done by. Half an hour to two hours, before that day, inside working hours, clear of everything in "busy", in local time. One at most.
 One draft for each item at most, {most} in all, what matters soonest first. Leave out anything in "already dealt with". No drafts is a good answer."""
 
@@ -7251,8 +7252,7 @@ def write_drafts(slug: str, cards: list[dict], mail: list[dict], shown: list[dic
              **({"due": project["due"]["date"]} if project.get("due") else {}),
              **({"busy": [{"from": spell(b), "to": spell(e), "with": t} for b, e, t in busy]} if busy is not None else {})}
     have = said_numbers([*material, *asked["what's known"], {"due": asked.get("due"), "items": [a["text"] for a in items]}])
-    messages = [{"role": "system", "content": DRAFT_INSTRUCTIONS.format(
-                    owner=owner, first=owner.split()[0] if owner != "the owner" else "", most=DRAFTS_KEPT)},
+    messages = [{"role": "system", "content": DRAFT_INSTRUCTIONS.format(owner=owner, most=DRAFTS_KEPT)},
                 {"role": "user", "content": json.dumps(asked, ensure_ascii=False)}]
     response = front_request(model, messages, None, max_tokens=4000, post=post, temperature=0.2, seconds=BACKFILL_SECONDS)
     answer = model_answer(re.sub(r"<think>.*?(</think>|$)", "", str(
@@ -9864,6 +9864,92 @@ def finish_native_decision(claim, success: bool, reason: str):
         store.finish(session, token, success, reason)
 
 
+# A web address may hold a pair of brackets of its own, as Wikipedia's do.
+MAIL_LINK = re.compile(r"\[([^\]]+)\]\((https?://(?:\([^()\s]*\)|[^()\s])+)\)")
+MAIL_ITEM = re.compile(r"([ \t]*)(?:[-*•]|([1-9]\d{0,2})\.)[ \t]+(\S.*)")
+
+
+def mail_lines(lines: list[str]) -> str:
+    return MAIL_LINK.sub(r'<a href="\2">\1</a>', "\n".join(lines)).replace("\n", "<br>\n")
+
+
+def mail_list(lines: list[str]) -> str:
+    """List lines, the first of them an item, as HTML. Lines set further in belong to the item above them."""
+    def depth(line: str) -> int:
+        return len(MAIL_ITEM.match(line)[1].expandtabs(4))
+
+    out, tag, number, at = [], "", 0, 0
+    top = depth(lines[0])
+    while at < len(lines):
+        item, end = MAIL_ITEM.match(lines[at]), at + 1
+        while end < len(lines) and not (MAIL_ITEM.match(lines[end]) and depth(lines[end]) <= top):
+            end += 1
+        under = lines[at + 1:end]
+        nested = next((i for i, line in enumerate(under) if MAIL_ITEM.match(line)), len(under))
+        if (kind := "ol" if item[2] else "ul") != tag:
+            out.append(f"</{tag}>\n<{kind}>" if tag else f"<{kind}>")
+            tag, number = kind, 0
+        # The number that was typed, even where it isn't the next one.
+        value = f' value="{item[2]}"' if item[2] and int(item[2]) != number + 1 else ""
+        number = int(item[2] or 0)
+        out.append(f"<li{value}>{mail_lines([item[3], *(line.strip() for line in under[:nested])])}"
+                   + (f"\n{mail_list(under[nested:])}" if under[nested:] else "") + "</li>")
+        at = end
+    return "\n".join([*out, f"</{tag}>"])
+
+
+def mail_html(body: str) -> str:
+    """A card's text as HTML that reads the same: its paragraphs, line breaks, lists and links, and no styling.
+    One line that starts like a list item stays as typed, since it may be a dash before a name."""
+    text = html.escape(body.replace("\r\n", "\n").replace("\r", "\n"))  # first, so nothing typed can be a tag
+    out = []
+    for block in re.split(r"(?:^|\n)(?:[ \t]*\n)+", text.rstrip()):
+        lines, words, at = block.split("\n"), [], 0
+        while at < len(lines):
+            end = at
+            if MAIL_ITEM.match(lines[at]):
+                end += 1
+                while end < len(lines) and (MAIL_ITEM.match(lines[end]) or lines[end][:1] in (" ", "\t")):
+                    end += 1
+            if sum(bool(MAIL_ITEM.match(line)) for line in lines[at:end]) > 1:
+                if words:
+                    out.append(f"<p>{mail_lines(words)}</p>")
+                out.append(mail_list(lines[at:end]))
+                words, at = [], end
+            else:
+                words.append(lines[at])
+                at += 1
+        if any(words):
+            out.append(f"<p>{mail_lines(words)}</p>")
+    return "\n".join(out)
+
+
+def mail_already(key: str) -> dict | None:
+    """The answer for a card that went out before. Raises when it may have."""
+    sent = read_json(MAIL_SENT)
+    if sent.get(key) == "pending":
+        raise ValueError("This may already have gone out. Check Sent")
+    return {"sent": True, "id": sent[key], "repeat": True} if key in sent else None
+
+
+def check_signature(sender: str, account: str) -> None:
+    """Reads the address's signature before anything is claimed or sent. gog reads it again as it sends, but its
+    error for a refused read doesn't say what was being read. No saved signature is fine."""
+    try:
+        # Short, so this and the send fit in the minute the app waits.
+        result = run_gog(["--readonly", "gmail", "sendas", "get", sender, "-a", account], timeout=12)
+        problem = f"exit {result.returncode}" if result.returncode else ""
+    except subprocess.TimeoutExpired:
+        problem = "timed out"
+    if problem:
+        print(f"mail signature unreadable: {problem}", flush=True)
+        raise ValueError(unread_signature(sender))
+
+
+def unread_signature(sender: str) -> str:
+    return f"The signature for {sender} couldn't be read. Nothing went out"
+
+
 def send_mail(draft: dict) -> dict:
     """Sends exactly what's on the card. A card can only go out once, even if the phone retries or
     loses the reply, so anything other than a clear failure stays recorded as sent."""
@@ -9883,26 +9969,37 @@ def send_mail(draft: dict) -> dict:
     account = next((a["account"] for a in mail_accounts() if a["email"] == sender), None)
     if account is None:
         raise ValueError("Choose an address to send from")
-    body = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1 (\2)", body)
+    plain = MAIL_LINK.sub(r"\1 (\2)", body)
     arguments = ["gmail", "send", "-a", account, f"--from={sender}", f"--to={','.join(to)}",
-                 f"--subject={subject}", "--body-file=-"]
+                 f"--subject={subject}", "--body-file=-", f"--signature-from={sender}"]
     if cc:
         arguments.append(f"--cc={','.join(cc)}")
     if (reply := str(draft.get("reply_to_message_id") or "")):
         arguments.append(f"--reply-to-message-id={reply}")
-    if draft.get("dry_run") is True:
-        result = run_gog(["--dry-run", *arguments], stdin=body)
-        return {"sent": False, "request": json.loads(result.stdout).get("request")}
+    # gog adds the signature with its links and pictures only to an HTML body, and reads one body from stdin. The
+    # other is in a file only this user can read, gone however this ends.
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="hermit-mail.", suffix=".html") as page:
+        page.write(mail_html(body))
+        page.flush()
+        arguments.append(f"--body-html-file={page.name}")
+        if draft.get("dry_run") is True:
+            result = run_gog(["--dry-run", *arguments], stdin=plain)
+            return {"sent": False, "request": json.loads(result.stdout).get("request")}
+        with mail_lock:
+            if (before := mail_already(key)):
+                return before
+        check_signature(sender, account)
+        return deliver_mail(draft, key, sender, arguments, plain)
+
+
+def deliver_mail(draft: dict, key: str, sender: str, arguments: list[str], plain: str) -> dict:
     with mail_lock:
-        sent = read_json(MAIL_SENT)
-        if sent.get(key) == "pending":
-            raise ValueError("This may already have gone out. Check Sent")
-        if key in sent:
-            return {"sent": True, "id": sent[key], "repeat": True}
+        if (before := mail_already(key)):
+            return before
         claim = claim_native_decision(draft, "mail")
-        write_json(MAIL_SENT, {**sent, key: "pending"})
+        write_json(MAIL_SENT, {**read_json(MAIL_SENT), key: "pending"})
     try:
-        result = run_gog(arguments, stdin=body)
+        result = run_gog(arguments, stdin=plain)
     except subprocess.TimeoutExpired:
         finish_native_decision(claim, False, "Delivery uncertain: check Sent")
         raise ValueError("Gmail didn't answer. Check Sent before trying again") from None
@@ -9913,7 +10010,8 @@ def send_mail(draft: dict) -> dict:
             write_json(MAIL_SENT, sent)
             finish_native_decision(claim, False, "Mail send failed; check before creating a new request")
             print(f"mail send failed: exit {result.returncode}", flush=True)
-            raise ValueError("Gmail didn't send that. Nothing went out")
+            raise ValueError(unread_signature(sender) if "fetch signature for" in (result.stderr or "")
+                             else "Gmail didn't send that. Nothing went out")
         message = (re.search(r'"(?:messageId|id)"\s*:\s*"([^"]+)"', result.stdout or "") or [None, "sent"])[1]
         write_json(MAIL_SENT, {**sent, key: message})
     finish_native_decision(claim, True, "Sent")
