@@ -95,14 +95,16 @@ CARD_GUIDE = (
     " Reach for a card whenever the answer is something to look at rather than read: numbers, a status, a "
     "schedule, a comparison, a list of things, a person, a record, or work you just did. If you're about to "
     "write three or more bullets of facts, that's a card instead. Build it from blocks (metrics for the "
-    "headline numbers, a list or table for the items, a sparkline for a trend, chips for flags, progress for "
-    "how far along) and fill it with the real details, with names, dates, amounts and links, so the user "
+    "headline numbers, a list or table for the items, a chart for amounts over time, bars for a ranking, a "
+    "donut for shares, a timeline for a day or a trip, chips for flags, progress for how far along) and fill it with the real details, with names, dates, amounts and links, so the user "
     "needn't ask a follow-up. Lay it out yourself with app, title and blocks; send kind only for a saved "
     "design named in this message. Then keep your reply to a sentence or two on what it means, and don't "
     "repeat the card in prose. Make the card something to use: a button for each likely next step, an input "
     "block when a step needs a detail from the user, and an id with a Refresh button when it will change. Set "
     "info: true on every card that isn't a draft, an approval or a question, so its buttons are offers and it "
-    "doesn't sit waiting on the user. When you've done work, show it as an info card: a list of what you did "
+    "doesn't sit waiting on the user. Give every info card a look too: always a tint and an icon for its subject, such as "
+    "tint: teal with icon: {symbol: airplane} for travel, and a cover as well when it marks an occasion, such as a trip or a "
+    "weekly review. When you've done work, show it as an info card: a list of what you did "
     "with done: true, then what's left. When the answer is a choice the user has to make, whether to do "
     "something or which of several, don't only advise in prose: show a Question card with the two to four "
     "real options, the one you'd pick first, and say in its body which you recommend and why in a sentence. "
@@ -121,8 +123,8 @@ ROUTINE_GUIDE = (
     "anything to a person, accept, decline or change an invitation, spend, sign, delete or archive: leave "
     "those to the user. Then show the result with hermes_card instead of summarizing it in prose. If "
     "there's something to look at, such as numbers, a status, a list of items or what was done, send one card "
-    "with info: true, built from blocks (metrics for the headline numbers, a list or table for the items, a "
-    "sparkline for a trend, chips for flags), with the real names, dates, amounts and links, what you did "
+    "with info: true, a tint and an icon for its subject (such as icon: {symbol: dollarsign.circle}), built from blocks (metrics for the headline numbers, a list "
+    "or table for the items, a chart for amounts over time, chips for flags), with the real names, dates, amounts and links, what you did "
     "marked done: true, a button for each likely next step, and a subject when it's about one thing. Only "
     "if the output itself needs the user's go-ahead or choice, also send a Question card with the two to "
     "four real options, the one you'd pick first, and say in its body which you recommend and why in a "
@@ -150,7 +152,7 @@ SCHEMA = {
         "Show the user a rich card in the Hermes iPhone app. Use it for anything the user should see "
         "as an object rather than prose: an email draft to approve (app 'Mail', fields From/To/Cc/Subject, "
         "body, actions Discard and Send), a calendar event, a document, a ticket, and information such as "
-        "numbers, a status, a comparison, a list or what you did, built from blocks with info: true. For a "
+        "numbers, a status, a comparison, a list or what you did, built from blocks with info: true, an icon and a tint. For a "
         "draft, body must be "
         "the exact text that would be sent, and internal notes or IDs belong in your reply, not the card. "
         "Showing a card sends nothing. Never perform the action until the user's next message asks for it."
@@ -173,6 +175,18 @@ SCHEMA = {
             "body": {"type": "string", "description": "Main content, as the recipient would read it. Markdown is supported."},
             "status": {"type": "string", "description": "Short state, such as 'Needs approval'."},
             "url": {"type": "string", "description": "https link the card opens."},
+            "icon": {"type": "object", "description": (
+                "The card's corner icon. Expected on every card with info: true, or it shows only a letter. One of: symbol "
+                "(an SF Symbol name for the subject, such as airplane, dollarsign.circle, figure.run or chart.bar), "
+                "emoji, bot (a bot's profile name, for its face) or site (such as stripe.com, for its logo). Leave it "
+                "out for a Mail draft, a Calendar event and other cards that belong to a real app.")},
+            "tint": {"type": "string", "description": (
+                "The card's color, used for its icon, cover and charts. Expected on every card with info: true: green, red, orange, yellow, blue, purple, "
+                "teal, pink, indigo or gray. Pick it for the subject and keep it the same each time.")},
+            "cover": {"type": "object", "description": (
+                "A picture across the top, for a card with an occasion: a trip, a launch, a weekly review. style "
+                "(waves, rings, dots, grid, peaks or glow) with an optional symbol or emoji, or url for an https "
+                "picture you know exists, with alt. Leave it out for approvals, drafts and everyday cards.")},
             "mail": {
                 "type": "object",
                 "description": "For Mail drafts only. Never shown on the card.",
@@ -268,9 +282,15 @@ SCHEMA = {
                     "chips {items: [{text, tint}]}; metrics {items: [{label, value, delta, trend: up|down|flat, tint}]} (tint colors the delta when up isn't good, such as spend); "
                     "progress {label, value 0 to 1, detail}; list {items: [{title, detail, trailing, symbol, tint, bot, done}]}; "
                     "table {columns: [..], rows: [[..]]}; sparkline {label, values: [numbers]}; image {url https or bot, alt}; "
-                    "divider {}; input {id, kind: text|toggle|choice|date|number, label, placeholder, options, value} for the "
+                    "divider {}; chart {style: bar|line|area, label, labels: [..], values: [numbers] or series: [{name, "
+                    "values, tint}], unit, target} for amounts over time; bars {items: [{label, value, detail}]} for a "
+                    "ranking; donut {center, items: [{label, value, detail, tint}]} for parts of a whole; rings {items: "
+                    "[{label, value 0 to 1, detail, tint}]} for up to three goals; timeline {items: [{time, title, "
+                    "detail, symbol, done, now}]} for a day, a trip or steps; heatmap {label, values: [a number a day, "
+                    "oldest first]} for habits and activity; callout {label, text, symbol, tint} for the one thing not to "
+                    "miss; input {id, kind: text|toggle|choice|date|number, label, placeholder, options, value} for the "
                     "user to fill in, which a button reads as {{input.<id>}} in its message or with. "
-                    "Tints: green, red, orange, yellow, blue, purple, gray. symbol is an SF Symbol name. bot is a bot's "
+                    "Tints: green, red, orange, yellow, blue, purple, teal, pink, indigo, gray. symbol is an SF Symbol name. bot is a bot's "
                     "profile name, such as chief-of-staff, and shows its face."),
                 "items": {"type": "object"},
             },
@@ -292,7 +312,7 @@ SCHEMA = {
             "info": {"type": "boolean", "description": (
                 "True for a card that tells rather than asks: a status, numbers, a list, what you did. Its "
                 "buttons are offers, so it doesn't wait on the user. Leave it out for a draft, an approval or "
-                "a question.")},
+                "a question. Send icon and tint along with it.")},
             "actions": {
                 "type": "array",
                 "description": "Up to 8 buttons with labels of one or two words. The last primary action is the filled button. Style 'option' shows a lettered choice. Use options or buttons on a card, not both.",
@@ -477,6 +497,12 @@ def build_card(args):
             card[key] = value
     if (url := _https(args.get("url"))):
         card["url"] = url
+    if (icon := build_icon(args.get("icon"))):
+        card["icon"] = icon
+    if (tint := _tint(args.get("tint"))):
+        card["tint"] = tint
+    if (cover := build_cover(args.get("cover"))):
+        card["cover"] = cover
     if (event := _event(args.get("event"))):
         card["event"] = event
     if (thread := _thread(args.get("thread"))):
@@ -680,7 +706,7 @@ CARD_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,60}")
 MAX_ITEMS = 12
 MAX_COLUMNS = 6
 MAX_SPARK = 60
-TINTS = {"green", "red", "orange", "yellow", "blue", "purple", "gray"}
+TINTS = {"green", "red", "orange", "yellow", "blue", "purple", "gray", "teal", "pink", "indigo"}
 SYMBOL = re.compile(r"[a-z0-9]+(\.[a-z0-9]+)*")
 # A bot's profile name, which the app turns into that bot's face from its own signed-in copy.
 BOT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -732,10 +758,147 @@ def _items(raw, keys, required):
     return rows
 
 
+# ---- A card's own look: its corner icon, its color and a cover across the top. All drawn by the app from a few
+# words, so a card stays as small to send as it was.
+
+COVERS = ("waves", "rings", "dots", "grid", "peaks", "glow")
+SITE = re.compile(r"(?=.{4,60}$)([a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?\.){1,3}[a-z]{2,12}")
+
+
+def _emoji(value):
+    """One emoji, or None. Letters and digits aren't one, and a joined emoji is several characters."""
+    text = _text(value) or ""
+    return text if 0 < len(text) <= 12 and not any(c.isalnum() or c.isspace() for c in text) and ord(text[0]) > 0x2000 else None
+
+
+def _site(value):
+    text = re.sub(r"^https://|/.*$", "", (_text(value) or "").lower())
+    return text if SITE.fullmatch(text) else None
+
+
+def build_icon(raw) -> dict | None:
+    if raw in (None, "", {}):
+        return None
+    if isinstance(raw, str):
+        raw = {"emoji": raw} if _emoji(raw) else {"symbol": raw}
+    icon = _clean(raw if isinstance(raw, dict) else {}, {"symbol": _symbol, "emoji": _emoji, "bot": _bot, "site": _site, "tint": _tint})
+    if not icon.keys() & {"symbol", "emoji", "bot", "site"}:
+        raise ValueError("icon needs one of: symbol (an SF Symbol name such as airplane), emoji, bot (a profile name) "
+                         "or site (such as stripe.com)")
+    return icon
+
+
+def build_cover(raw) -> dict | None:
+    if raw in (None, "", {}):
+        return None
+    if isinstance(raw, str):
+        raw = {"url": raw} if raw.lower().startswith("http") else {"style": raw}
+    cover = _clean(raw if isinstance(raw, dict) else {}, {
+        "style": lambda v: (_text(v) or "").lower() if (_text(v) or "").lower() in COVERS else None,
+        "url": _https, "alt": _short, "symbol": _symbol, "emoji": _emoji, "tint": _tint})
+    if "url" not in cover and "style" not in cover:
+        raise ValueError(f"cover needs a style ({', '.join(COVERS)}) or an https url of a picture")
+    return cover
+
+
+# ---- Blocks that are drawings. Each travels as the plain block nearest to it, with `look` saying how to draw it, so an
+# app from before these still shows a chart as a trend line and a timeline as a list, instead of nothing.
+
+LOOKS = ("chart", "bars", "donut", "rings", "timeline", "heatmap", "callout")
+MAX_POINTS = 60
+MAX_HEAT = 182
+
+
+def _numbers(raw, most):
+    return [v for v in (_number(v) for v in (raw if isinstance(raw, list) else [])[-most:]) if v is not None]
+
+
+def _percent(share):
+    return f"{round(share * 100)}%"
+
+
+def build_look(look: str, raw: dict) -> dict | None:
+    if look == "callout":
+        text = _text(raw.get("text"))
+        return {"type": "text", "look": look, "text": text,
+                **_clean(raw, {"label": lambda v: _short(v, 60), "symbol": _symbol, "tint": _tint})} if text else None
+    if look == "chart":
+        lines = [{"values": raw.get("values"), "tint": raw.get("tint")}] if raw.get("values") else raw.get("series")
+        series = []
+        for line in (lines if isinstance(lines, list) else [])[:3]:
+            values = _numbers(line.get("values"), MAX_POINTS) if isinstance(line, dict) else []
+            if values:
+                series.append({"values": values, **_clean(line, {"name": lambda v: _short(v, 24), "tint": _tint})})
+        if not series or len(series[0]["values"]) < 2:
+            raise ValueError("a chart needs values, or series: [{name, values, tint}], with at least two numbers each")
+        if len({len(line["values"]) for line in series}) > 1:
+            raise ValueError("every series in a chart needs the same number of values")
+        style = (_text(raw.get("style")) or "bar").lower()
+        if style not in ("bar", "line", "area"):
+            raise ValueError("a chart's style is bar, line or area. For a ranking, use a bars block")
+        labels = [_short(label, 12) or "" for label in (raw.get("labels") if isinstance(raw.get("labels"), list) else [])[-MAX_POINTS:]]
+        if labels and len(labels) != len(series[0]["values"]):
+            raise ValueError("a chart's labels need one for each value")
+        return {"type": "sparkline", "look": look, "style": style, "values": series[0]["values"], "series": series,
+                **({"labels": labels} if any(labels) else {}),
+                **_clean(raw, {"label": _short, "detail": lambda v: _short(v, 30), "unit": lambda v: _short(v, 6),
+                               "tint": _tint, "target": _number})}
+    if look == "heatmap":
+        values = _numbers(raw.get("values"), MAX_HEAT)
+        if len(values) < 7:
+            raise ValueError("a heatmap needs at least seven numbers in values, one for each day, oldest first")
+        return {"type": "sparkline", "look": look, "values": values,
+                **_clean(raw, {"label": _short, "detail": lambda v: _short(v, 30), "tint": _tint})}
+    entries = [e for e in (raw.get("items") if isinstance(raw.get("items"), list) else []) if isinstance(e, dict)]
+    head = _clean(raw, {"label": _short, "detail": lambda v: _short(v, 30), "tint": _tint})
+    if look == "timeline":
+        items = []
+        for entry in entries[:MAX_ITEMS]:
+            item = _clean(entry, {"title": _short, "detail": _short, "symbol": _symbol, "tint": _tint, "bot": _bot,
+                                  "trailing": lambda v: _short(v, 30), "done": lambda v: v if isinstance(v, bool) else None})
+            if (when := _short(entry.get("time"), 30)):
+                item["trailing"] = when
+            if entry.get("now") is True:
+                item["now"] = True
+            if "title" in item:
+                items.append(item)
+        return {"type": "list", "look": look, "items": items, **head} if items else None
+    # What's left are amounts: bars ranked by size, a donut's parts of a whole, and rings filled from 0 to 1.
+    items = []
+    for entry in entries[:{"rings": 3, "donut": 6}.get(look, MAX_ITEMS)]:
+        # `title`, `amount` and `trailing` are what these become, so a card copied from the chat still reads.
+        amount = _number(entry.get("amount") if entry.get("amount") is not None else entry.get("value"))
+        title = _short(entry.get("label") or entry.get("title"), 60)
+        if amount is None or not title:
+            raise ValueError(f"each item in a {look} block needs a label and a value that is a plain number")
+        if amount < 0:
+            raise ValueError(f"a {look} block can't show a negative value: use a chart or a table")
+        items.append({"title": title, "amount": min(1.0, amount) if look == "rings" else amount,
+                      **_clean({**entry, "trailing": entry.get("detail") or entry.get("trailing")},
+                               {"trailing": lambda v: _short(v, 30), "tint": _tint, "bot": _bot, "symbol": _symbol})})
+    if not items:
+        return None
+    whole = sum(item["amount"] for item in items)
+    if look != "rings" and whole <= 0:
+        raise ValueError(f"a {look} block needs at least one value above zero")
+    for item in items:
+        if "trailing" not in item:
+            item["trailing"] = f"{item['amount']:g}" if look == "bars" else _percent(item["amount"] / whole if look == "donut" else item["amount"])
+        if look != "bars":
+            item["symbol"] = "circle.fill"
+    if look == "donut":
+        head |= _clean(raw, {"text": lambda v: _short(v, 12)}) or _clean({"text": raw.get("center")}, {"text": lambda v: _short(v, 12)})
+    return {"type": "list", "look": look, "items": items, **head}
+
+
 def build_block(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
     kind = (_text(raw.get("type")) or "").lower()
+    # A card copied back out of the chat has the plain type with its look beside it.
+    look = (_text(raw.get("look")) or kind).lower()
+    if look in LOOKS:
+        return build_look(look, raw)
     if kind == "text":
         block = _clean(raw, {"text": _text, "style": lambda v: _text(v) if _text(v) in ("body", "caption", "headline") else None})
         return {"type": kind, **block} if "text" in block else None
@@ -783,7 +946,7 @@ def build_block(raw) -> dict | None:
     if kind == "input":
         return build_input(raw)
     raise ValueError(f"unknown block type {kind!r}: use text, fields, chips, metrics, progress, list, table, "
-                     "sparkline, image, divider or input")
+                     "sparkline, image, divider, input, chart, bars, donut, rings, timeline, heatmap or callout")
 
 
 INPUT_ID = re.compile(r"[a-z][a-z0-9_]{0,30}")
@@ -844,6 +1007,9 @@ def build_blocks(raw) -> list:
 # app shows it like any other. A bot's own kinds come first, then the shared ones every bot can use.
 
 KIND_TOOL = "hermit_card_kind"
+# What a design keeps of a card. `info` was missing once, so a dashboard made from a design waited on its owner.
+KIND_KEYS = ("app", "title", "subtitle", "body", "status", "url", "icon", "tint", "cover", "fields", "blocks", "actions", "id",
+             "info", "subject")
 KIND_NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,40}")
 BINDING = re.compile(r"\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
 
@@ -930,8 +1096,7 @@ def expand_kind(name: str, data) -> dict:
         raise ValueError(f"the user turned off the card design {name!r} in the Hermit app. Send the card without "
                          "kind, as a plain card")
     data = data if isinstance(data, dict) else {}
-    template = {key: kind[key] for key in ("app", "title", "subtitle", "body", "status", "url", "fields", "blocks", "actions", "id")
-                if key in kind}
+    template = {key: kind[key] for key in KIND_KEYS if key in kind}
     return fill(template, data)
 
 
@@ -1211,7 +1376,7 @@ KIND_SCHEMA = {
         "Save a card kind: a reusable card layout for the Hermit app, so cards of one sort always look the same "
         "and you only send their data. Use it when the user asks for a card for something, or when you send the "
         "same sort of card again and again. A kind has the card's own keys (app, title, subtitle, body, status, "
-        "url, fields, blocks, actions) where any string can read data with {{name}} or {{a.b}}. A string that is "
+        "url, icon, tint, cover, fields, blocks, actions, info) where any string can read data with {{name}} or {{a.b}}. A string that is "
         "only a binding, such as \"{{values}}\", keeps a list or number as it is. In a list of items or table rows, "
         "an entry {\"each\": \"tasks\", \"item\": {...}} repeats item for every entry of data.tasks, with that "
         "entry's keys readable directly. Give `sample`, realistic data: the result is a preview card filled with it, "
@@ -1249,8 +1414,7 @@ def handle_kind(args, **_kwargs):
             kind = find_kind(name)
             if kind is None:
                 raise ValueError(f"there's no card kind called {name!r}")
-            template = {key: kind[key] for key in ("app", "title", "subtitle", "body", "status", "url", "fields", "blocks", "actions", "id")
-                        if key in kind}
+            template = {key: kind[key] for key in KIND_KEYS if key in kind}
             return json.dumps({"name": name, "description": kind.get("description") or "", "template": template,
                                "sample": kind.get("sample") or {}, "off": kind.get("off") is True,
                                "note": "Edit the template and save it again with the same name."})
@@ -1260,8 +1424,7 @@ def handle_kind(args, **_kwargs):
         sample = args.get("sample") if isinstance(args.get("sample"), dict) else {}
         # The preview goes through exactly what a real card will, so a kind that saves is a kind that shows.
         preview = build_card(fill(template, sample))
-        kind = {key: template[key] for key in ("app", "title", "subtitle", "body", "status", "url", "fields", "blocks", "actions", "id")
-                if key in template}
+        kind = {key: template[key] for key in KIND_KEYS if key in template}
         kind["description"] = _short(args.get("description")) or ""
         kind["sample"] = sample
         # What Settings → Card designs shows, and whether the owner has turned it off there.

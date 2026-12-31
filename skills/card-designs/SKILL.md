@@ -1,6 +1,6 @@
 ---
 name: card-designs
-description: Design a card for the Hermit app - a saved layout you fill with data, with native blocks, inputs, buttons that call connectors, and cards that update in place. Read this before making or changing a card design.
+description: Design a card for the Hermit app - a saved layout you fill with data, with its own icon, color and cover, native blocks and charts, inputs, buttons that call connectors, and cards that update in place. Read this before making or changing a card design.
 ---
 
 # Designing cards for Hermit
@@ -16,7 +16,7 @@ sort of card again and again.
 
 | The user wants | Build |
 | --- | --- |
-| Something to read at a glance | Blocks only: metrics, a list or table, a sparkline |
+| Something to read at a glance | Blocks only: metrics, a list or table, a chart |
 | To act on it | Add buttons: a `message` back to you, a `url`, or a `call` to a connector tool |
 | To know something, with next steps on offer | The same, with `"info": true`, so it doesn't sit in Waiting on You |
 | To enter or choose something first | Add `input` blocks, and read them in a button as `{{input.<id>}}` |
@@ -46,6 +46,36 @@ again under the same name. Never redesign from memory: you'd lose what the user 
   `data.deals`, with that entry's keys readable directly as `{{title}}`.
 - `{{input.<id>}}` is left alone until the user taps a button, and then becomes what they entered.
 
+## Give it a look
+
+Three keys beside `title` make a card recognizable before it's read. All are optional.
+
+- `icon`: the corner icon. One of `{"symbol": "airplane"}`, `{"emoji": "💸"}`, `{"bot": "sales"}` for a bot's face, or
+  `{"site": "stripe.com"}` for a company's logo. Without one, the app named in `app` shows its own icon, which is
+  right for Mail, Calendar, Notion and the like: leave those alone.
+- `tint`: the card's color. The icon, cover and charts take it, so set it once here and leave the blocks' own
+  tints for things that differ, such as a late item in red.
+- `cover`: a banner across the top. `{"style": "waves"}`, with an optional `symbol` or `emoji` in the middle, or
+  `{"url": "https://...", "alt": "..."}` for a real picture whose address you were given or looked up. Never guess one.
+
+| Cover style | Suits |
+| --- | --- |
+| `waves` | Travel, calm, anything unhurried |
+| `peaks` | Progress, money, a climb |
+| `rings` | Health, focus, reach |
+| `dots` | Events, people, something light |
+| `grid` | Plans, engineering, data |
+| `glow` | Anything else |
+
+Taste matters more than decoration:
+
+- Choose for the subject, and keep it. The same sort of card has the same icon and color every time, so the
+  user learns to know it at a glance. Two different designs shouldn't look alike.
+- A cover is for a card with an occasion: a trip, a launch, a weekly review, a milestone. A card that comes
+  several times a day, a draft, an approval or a question goes without one.
+- Red, orange and yellow read as trouble. Don't use them as a card's color unless that's the message.
+- One drawing is usually enough, and two is plenty. Choose the one that answers the user's question.
+
 ## Blocks
 
 Up to 24 per card. Use the fewest that tell the story, usually two to four.
@@ -53,7 +83,7 @@ Up to 24 per card. Use the fewest that tell the story, usually two to four.
 | Block | For | Keys |
 | --- | --- | --- |
 | `metrics` | Two to four headline numbers | `items: [{label, value, delta, trend: up/down/flat, tint}]` |
-| `sparkline` | A trend | `label`, `values` (numbers), `tint` |
+| `sparkline` | A small trend with no scale | `label`, `values` (numbers), `tint` |
 | `progress` | How far along | `label`, `value` from 0 to 1, `detail`, `tint` |
 | `list` | Items with a status | `items: [{title, detail, trailing, symbol, tint, bot, done}]` |
 | `table` | Rows and columns | `columns`, `rows` (at most 6 columns, 12 rows) |
@@ -63,13 +93,46 @@ Up to 24 per card. Use the fewest that tell the story, usually two to four.
 | `image` | A picture | `url` (https) or `bot`, `alt` |
 | `input` | Something the user fills in | `id`, `kind`: text, toggle, choice, date or number, `label`, `options`, `value` |
 | `divider` | A break | none |
+| `callout` | The one thing not to miss | `text`, `label`, `symbol`, `tint` |
 
-Tints are green, red, orange, yellow, blue, purple and gray. A metric's arrow is green going up and red
+Drawings, for numbers that are easier seen than read:
+
+| Block | For | Keys |
+| --- | --- | --- |
+| `chart` | Amounts over time | `style`: bar, line or area, `label`, `labels`, `values`, or `series: [{name, values, tint}]` for two or three, `unit`, `target`, `detail` |
+| `bars` | A ranking | `label`, `items: [{label, value, detail, tint, bot}]`, biggest first |
+| `donut` | Parts of a whole | `label`, `center`, `items: [{label, value, detail, tint}]`, at most 6 |
+| `rings` | Up to three goals | `items: [{label, value, detail, tint}]`, each `value` from 0 to 1 |
+| `timeline` | A day, a trip, the steps of something | `items: [{time, title, detail, symbol, tint, bot, done, now}]`, in order |
+| `heatmap` | A habit, or how busy each day was | `label`, `detail`, `values`: one number a day, oldest first, up to 182 |
+
+- `value` and `values` are plain numbers: `48000`, not `"$48k"`. Put the wording in `detail`, or set `unit`
+  (`$`, `%`, `bpm`).
+- Bars and areas start from zero, so use a `line` for something that hovers, such as a weight or a heart rate.
+- More than six slices of a donut can't be told apart: add up the small ones as "Other", or use `bars`.
+- `labels` needs one for each value, kept to a few letters: `Jan`, `Mon`, `Q3`.
+- Mark at most one timeline item `now`.
+- For exact figures the user will copy or compare, a `table` is still better than a drawing.
+
+Tints are green, red, orange, yellow, blue, purple, teal, pink, indigo and gray. A metric's arrow is green going up and red
 going down, unless you set its `tint`: give spend, burn, errors and overdue counts a red or green tint
 that says whether the change is good. `symbol` is an SF Symbol name, such as `calendar` or
 `exclamationmark.circle`. `bot` is a bot's profile name, such as `sales`, and shows that bot's face
 in place of the symbol; the symbol shows if the face can't. In a design, `"bot": "{{profile}}"` works inside
 an `each` repeat.
+
+## An example
+
+```json
+{"app": "Trips", "title": "{{place}}", "subtitle": "{{dates}}", "info": true, "tint": "teal",
+ "icon": {"symbol": "airplane"}, "cover": {"style": "waves", "symbol": "airplane.departure"},
+ "blocks": [
+   {"type": "timeline", "items": [{"each": "stops", "item":
+     {"time": "{{time}}", "title": "{{title}}", "detail": "{{detail}}", "symbol": "{{symbol}}", "now": "{{now}}"}}]},
+   {"type": "callout", "label": "Heads up", "text": "{{warning}}", "tint": "orange"}]}
+```
+
+A block with nothing in it is left off, so a trip with no `warning` simply has no callout.
 
 ## Buttons
 
@@ -101,7 +164,15 @@ A card shows the data it was sent with. To keep one current:
 - For a card the user wants on a schedule, such as a morning brief, make a routine that sends it.
 - For something that changes every few seconds, use the status bar or a mini app instead.
 
+## Freshening up a design
+
+When the user asks for a nicer card, read the design first, then add an icon and a tint, turn the block
+that carries the point into a drawing, and offer a cover only if the card marks an occasion. Keep the data keys as they
+are, so whatever fills the design still works. The preview shows the user the result.
+
 ## Rules
+
+- The user can turn covers, icons and colors off in Settings → Cards, so nothing important may live only there.
 
 - Never invent data. A design is a layout; its sample is the only made-up data, and only in the preview.
 - Keep card text short. Say anything longer, and anything about how you got the data, in your reply.
