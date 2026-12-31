@@ -936,6 +936,33 @@ def update_profile(home: pathlib.Path, *, description: str | None = None, look: 
     os.replace(temporary, path)
 
 
+def keeps_running(home: pathlib.Path | None, routine: str | None) -> bool:
+    """Whether a routine repeats with no end. A one-off, or one with a set number of runs, is a check somebody
+    asked for. Hermes removes a job after its last run, so one that can't be found counts as that too."""
+    if not (home and routine):
+        return False
+    try:
+        held = read_json(home / "cron/jobs.json")
+        jobs = held.get("jobs") if isinstance(held, dict) else held
+        for job in jobs or []:
+            if isinstance(job, dict) and job.get("name") == routine:
+                schedule, repeat = job.get("schedule"), job.get("repeat")
+                once = isinstance(schedule, dict) and schedule.get("kind") == "once"
+                if not once and not (isinstance(repeat, dict) and repeat.get("times")):
+                    return True
+    except (OSError, ValueError, TypeError):
+        pass
+    return False
+
+
+def arrives_quietly(device: dict, profile: str, routine: str | None, standing: bool) -> bool:
+    """A routine that keeps running posts to its chat without a notification, unless this device asked for one.
+    The morning brief was set up to notify. An app from before this sends no `loud_routines`, and its Settings
+    say routines notify, so there they still do."""
+    return (standing and routine != BRIEF_ROUTINE and "loud_routines" in device
+            and f"{profile}/{routine}" not in device["loud_routines"])
+
+
 def is_muted(device: dict, profile: str, routine: str | None = None, now: float | None = None) -> bool:
     """Muted for good, muted until a time that hasn't passed, or this routine is muted."""
     if profile in device.get("muted", []):
@@ -14339,6 +14366,7 @@ def push(profile: str, reply: str, data: dict | None = None, category: str | Non
     relay = use_relay()
     config = None if relay else json.loads(APNS_CONFIG.read_text())
     muted_as = routine
+    standing = keeps_running(homes().get(profile), routine)
     shown = " ".join([title or "", routine or "", plain_text(reply), str((data or {}).get("title") or ""), *(str(o.get("label")) for o in (data or {}).get("options") or [])])
     if about_private(shown, (data or {}).get("session")):
         # No buttons either: nobody should allow or answer what they can't read.
@@ -14361,7 +14389,7 @@ def push(profile: str, reply: str, data: dict | None = None, category: str | Non
     reached: set[str] = set()
     relay_tokens: dict[str, str] = {}
     for device in load_devices():
-        if is_muted(device, profile, muted_as):
+        if is_muted(device, profile, muted_as) or arrives_quietly(device, profile, muted_as, standing):
             continue
         if relay:
             had_token = bool(device.get("relay_token"))
@@ -17290,6 +17318,8 @@ class Handler(BaseHTTPRequestHandler):
         # Calls: the token PushKit gave this install, whether bots may ring it, and routines that always do.
         voip_token = str(body.get("voip_token") or "")
         ringing = [str(name)[:200] for name in (body.get("ringing_routines") or [])][:200]
+        # Routines that keep running and should still notify here. Older apps don't send it.
+        loud = body.get("loud_routines")
         # What starts a Live Activity on this install by push. Absent when Live Activities are off there.
         live_token = str(body.get("live_token") or "")
         # Whose key registered it, so removing that device ends its notifications too.
@@ -17298,6 +17328,7 @@ class Handler(BaseHTTPRequestHandler):
                  "topic": push_topic(body.get("topic"), ""),
                  "muted_routines": muted_routines, "muted_until": muted_until,
                  "rings": bool(body.get("rings")), "ringing_routines": ringing,
+                 **({"loud_routines": [str(name)[:200] for name in loud][:200]} if isinstance(loud, list) else {}),
                  # What this version of the app can do, which the plugin reads before a card relies on it.
                  "can": [name for name in (body.get("can") or [])[:20] if isinstance(name, str) and re.fullmatch(r"[a-z-]{1,24}", name)],
                  **({"voip_token": voip_token} if re.fullmatch(r"[0-9a-f]{32,200}", voip_token) else {}),
