@@ -165,7 +165,7 @@ SIGNALS_STATE = STATE / "signals.json"
 MAC_INTEGRATIONS = ("messagesRead", "notes")
 # Switches an app that doesn't know them yet leaves as they were, so an older copy can't turn one off.
 KEPT_INTEGRATIONS = ("recaps", "macCalls", "macDictation", "dictationTidy", "terminal", "cardActions", "botBrowser", "macScreen", "androidPhone", "browserLogins",
-                     "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep", "nextMessage")
+                     "subjects", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep", "nextMessage", "autoUpdate")
 # Switches that are on until someone turns them off.
 ON_UNLESS_OFF = ("macCalls", "macDictation", "dictationTidy", "cardHelpers", "prepareWork", "infoCards", "pageRefresh", "nextStep",
                  "browserLogins", "nextMessage")
@@ -268,17 +268,23 @@ def installed_plugin_version() -> str | None:
     return None
 
 
+# The version this process is running. The files can be newer, between an update and the restart that starts it.
+RUNNING_VERSION = installed_plugin_version()
+
+
 def bridge_update_status() -> dict:
-    installed = installed_plugin_version()
+    installed = RUNNING_VERSION
     latest = None
     try:
         with urllib.request.urlopen(PUBLISHED_PLUGIN, timeout=8) as response:
             latest = yaml_version(response.read(4096).decode())
     except Exception:
         pass
-    return {"installed": installed, "latest": latest, "available": version_is_newer(latest, installed),
+    available = version_is_newer(latest, installed)
+    return {"installed": installed, "latest": latest, "available": available,
             # A plugin copied in by hand has no source to update from.
-            "canUpdate": (PLUGIN_ROOT / ".git").exists()}
+            "canUpdate": (PLUGIN_ROOT / ".git").exists(),
+            "auto": integration_on("autoUpdate"), "failed": available and update_failed(latest)}
 
 
 def restart_labels(agents: pathlib.Path) -> list[str]:
@@ -287,16 +293,18 @@ def restart_labels(agents: pathlib.Path) -> list[str]:
     return [name for name in names if name.startswith(("ai.hermes.gateway", "ai.hermes.dashboard"))]
 
 
-def update_script(hermes: str, plugin: str, domain: str, labels: list[str]) -> str:
-    restarts = [f"launchctl kickstart -k {shlex.quote(domain + '/' + label)}" for label in labels + [LABEL_BRIDGE]]
-    return "sleep 1; " + shlex.quote(hermes) + " plugins update " + shlex.quote(plugin) + " && { " + "; ".join(restarts) + "; }"
+def restart_script(domain: str, labels: list[str]) -> str:
+    return "; ".join(f"launchctl kickstart -k {shlex.quote(domain + '/' + label)}" for label in labels + [LABEL_BRIDGE])
 
 
-def linux_update_script(hermes: str, plugin: str) -> str:
+def linux_restart_script(hermes: str) -> str:
     """On Linux Hermes restarts its own gateways, however they were installed, and systemd restarts the bridge.
     The bridge goes last, because that ends this process."""
-    return ("sleep 1; " + shlex.quote(hermes) + " plugins update " + shlex.quote(plugin) + " && { "
-            + shlex.quote(hermes) + " gateway restart --all --yes; systemctl --user restart " + SERVICE_UNIT + "; }")
+    return shlex.quote(hermes) + " gateway restart --all --yes; systemctl --user restart " + SERVICE_UNIT
+
+
+def update_script(hermes: str, plugin: str, restarts: str) -> str:
+    return "sleep 1; " + shlex.quote(hermes) + " plugins update " + shlex.quote(plugin) + " && { " + restarts + "; }"
 
 
 def hermes_binary() -> str:
@@ -305,19 +313,159 @@ def hermes_binary() -> str:
     return str(bundled) if bundled.exists() else tool_path("hermes")
 
 
+def restarts_here() -> str:
+    return (restart_script(f"gui/{os.getuid()}", restart_labels(pathlib.Path.home() / "Library/LaunchAgents"))
+            if IS_MAC else linux_restart_script(hermes_binary()))
+
+
+def update_env() -> dict:
+    # Hermes's own commands should behave as they would from a terminal.
+    return {name: value for name, value in os.environ.items() if name != "HERMES_DISABLE_LAZY_INSTALLS"}
+
+
+def run_detached(script: str) -> None:
+    with (HOME / "logs/hermit-update.log").open("ab") as log:
+        # Detached, because restarting the bridge ends this process.
+        subprocess.Popen(["/bin/sh", "-c", script], stdout=log, stderr=log, start_new_session=True, env=update_env())
+
+
+# Held while an update's files are being fetched, so a tap on Update and the computer's own never run at once.
+bridge_update_lock = threading.Lock()
+
+
 def start_bridge_update() -> dict:
     if not (PLUGIN_ROOT / ".git").exists():
         raise ValueError("This plugin was installed by hand, so update it on the computer Hermes runs on.")
-    hermes = hermes_binary()
-    script = (update_script(hermes, PLUGIN_ROOT.name, f"gui/{os.getuid()}",
-                            restart_labels(pathlib.Path.home() / "Library/LaunchAgents"))
-              if IS_MAC else linux_update_script(hermes, PLUGIN_ROOT.name))
-    # Hermes's own commands should behave as they would from a terminal.
-    env = {name: value for name, value in os.environ.items() if name != "HERMES_DISABLE_LAZY_INSTALLS"}
-    with (HOME / "logs/hermit-update.log").open("ab") as log:
-        # Detached, because restarting the bridge ends this process.
-        subprocess.Popen(["/bin/sh", "-c", script], stdout=log, stderr=log, start_new_session=True, env=env)
+    with bridge_update_lock:
+        run_detached(update_script(hermes_binary(), PLUGIN_ROOT.name, restarts_here()))
     return {"ok": True}
+
+
+# Updates the computer installs by itself, while the owner's switch for it is on. They restart every gateway, so
+# they wait until nothing is running and nobody is using the app. The kept file is the last version tried: a version
+# that didn't install, or a restart that didn't bring it up, waits hours before another go and never loops.
+AUTO_UPDATE = STATE / "auto-update.json"
+AUTO_UPDATE_CHECK = 600
+# Busy bots leave gaps of only seconds, so a waiting update looks often, and twice before it acts.
+AUTO_UPDATE_WAIT = 5
+AUTO_UPDATE_AGAIN = 6 * 3600
+AUTO_UPDATE_RESTART = 300
+quiet_checks = 0
+# What was published when last asked, so looking often for a quiet moment doesn't ask GitHub each time.
+update_seen: dict = {"at": 0.0, "status": None}
+
+
+def update_tried(version: str) -> dict | None:
+    try:
+        tried = read_json(AUTO_UPDATE)
+    except (OSError, ValueError):
+        return None
+    return tried if isinstance(tried, dict) and tried.get("version") == version else None
+
+
+def update_failed(version: str) -> bool:
+    """Whether this version was tried and still isn't what's running. A restart gets a few minutes to finish."""
+    tried = update_tried(version)
+    return bool(tried and (tried.get("failed") or time.time() - float(tried.get("at") or 0) > AUTO_UPDATE_RESTART))
+
+
+def note_update(version: str, failed: bool) -> None:
+    write_json(AUTO_UPDATE, {"version": version, "at": time.time(), "failed": failed})
+
+
+def gateway_working(home: pathlib.Path) -> bool:
+    """Whether the gateway of this home has a turn, a routine or a helper running, by Hermes's own account."""
+    agent = str(HOME / "hermes-agent")
+    if agent not in sys.path:
+        sys.path.insert(0, agent)
+    from hermes_cli.gateway_lifecycle_guards import live_work
+    work = live_work(home)
+    # None is a gateway that isn't running, which has nothing to interrupt.
+    return bool(work and (work.get("active_work") or work.get("active_agents")))
+
+
+def in_use() -> str | None:
+    """What a restart would interrupt right now, or None. Anything that can't be told counts as in use."""
+    now, ticks = time.time(), time.monotonic()
+    if any(now - at < PRESENCE_SECONDS for at in list(presence.values())):
+        return "a chat is open"
+    if any(now - call["used"] < LOCAL_CALL_IDLE for call in list(local_calls.values())):
+        return "a call"
+    # A tmux or herdr session outlives the bridge, so it only counts while someone is typing in it.
+    if any(t.ended is None and (not t.host.get("mux") or now - t.typed < 600) for t in list(terminals.values())):
+        return "a terminal"
+    views = [*list(browser_views.values()), *list(android_views.values()), *list(hermit_screen.views.values())]
+    if any(not view.closed and ticks - view.seen < BROWSER_IDLE for view in views):
+        return "a live view"
+    if any(job["status"] in ("queued", "working") for job in list(solo_jobs.values())) or tidings_running.is_set() or making:
+        return "work of its own"
+    if gateway_starting():
+        return "a restart"
+    try:
+        if any(gateway_working(home) for name, home in homes().items() if name == "default" or is_standalone(home)):
+            return "a bot is working"
+    except Exception as error:
+        print(f"auto update: can't tell what's running ({type(error).__name__})", flush=True)
+        return "unknown"
+    return None
+
+
+def auto_update_step(run=subprocess.run) -> int:
+    """One look at whether to update, and the seconds until the next."""
+    global quiet_checks
+    if not integration_on("autoUpdate"):
+        quiet_checks = 0
+        return 60
+    if update_seen["status"] is None or time.monotonic() - update_seen["at"] >= AUTO_UPDATE_CHECK:
+        update_seen.update(at=time.monotonic(), status=bridge_update_status())
+    status = update_seen["status"]
+    if not status["available"] or not status["canUpdate"]:
+        quiet_checks, update_seen["status"] = 0, None
+        return AUTO_UPDATE_CHECK
+    latest = status["latest"]
+    tried = update_tried(latest)
+    if tried and time.time() - float(tried.get("at") or 0) < AUTO_UPDATE_AGAIN:
+        return AUTO_UPDATE_CHECK
+    # Quiet twice running, so the moment between one turn and the next doesn't count.
+    quiet_checks = 0 if in_use() else quiet_checks + 1
+    if quiet_checks < 2:
+        return AUTO_UPDATE_WAIT
+    with bridge_update_lock:
+        if version_is_newer(latest, installed_plugin_version()):
+            print(f"auto update: getting {latest}", flush=True)
+            try:
+                with (HOME / "logs/hermit-update.log").open("ab") as log:
+                    code = run([hermes_binary(), "plugins", "update", PLUGIN_ROOT.name], stdin=subprocess.DEVNULL,
+                               stdout=log, stderr=log, timeout=300, env=update_env()).returncode
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"auto update: {type(error).__name__}", flush=True)
+                code = -1
+            # Hermes's scan can turn a version down, and then the files stay as they were.
+            if code != 0 or version_is_newer(latest, installed_plugin_version()):
+                print(f"auto update: {latest} didn't install (exit {code})", flush=True)
+                note_update(latest, failed=True)
+                return AUTO_UPDATE_CHECK
+        # Getting it took a moment, and a turn may have started. The files are in place, so only the restart waits.
+        if in_use():
+            quiet_checks = 0
+            return AUTO_UPDATE_WAIT
+        if not integration_on("autoUpdate"):
+            return 60
+        print(f"auto update: restarting into {latest}", flush=True)
+        note_update(latest, failed=False)
+        run_detached("sleep 1; " + restarts_here())
+    return AUTO_UPDATE_CHECK
+
+
+def auto_update_loop() -> None:
+    time.sleep(120)
+    while True:
+        try:
+            wait = auto_update_step()
+        except Exception as error:
+            print(f"auto update: {type(error).__name__}", flush=True)
+            wait = AUTO_UPDATE_CHECK
+        time.sleep(wait)
 
 
 def hermes_compatibility() -> dict:
@@ -16993,4 +17141,5 @@ if __name__ == "__main__":
     threading.Thread(target=tidy_loop, daemon=True).start()
     threading.Thread(target=bot_browser_loop, daemon=True).start()
     threading.Thread(target=android_loop, daemon=True).start()
+    threading.Thread(target=auto_update_loop, daemon=True).start()
     Server(("127.0.0.1", HTTP_PORT), Handler).serve_forever()
