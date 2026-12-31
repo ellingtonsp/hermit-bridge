@@ -13957,7 +13957,13 @@ def udp_loop() -> None:
 BOT_BROWSER_CDP = os.getenv("HERMIT_BOT_BROWSER_CDP") or "http://127.0.0.1:9230"
 BROWSER_IDLE = 60
 BROWSER_FRAME_WAIT = 5.0
-BROWSER_KEYS = {"Enter": 13, "Backspace": 8, "Tab": 9, "Escape": 27}
+BROWSER_KEYS = {"Enter": 13, "Backspace": 8, "Tab": 9, "Escape": 27, "Space": 32, "PageUp": 33, "PageDown": 34, "End": 35,
+                "Home": 36, "Left": 37, "Up": 38, "Right": 39, "Down": 40, "Delete": 46, **{f"F{n}": 111 + n for n in range(1, 13)}}
+# Chrome's numbers for keys held with a key. The bot browser runs on Linux, so Command is Control there.
+BROWSER_MODIFIERS = {"option": 1, "control": 2, "command": 2, "shift": 8}
+# What a live view can ask of this bridge: 2 adds a button pressed, moved and let go, typing as keys, and copy
+# and paste. An app that finds no number here sends whole taps and drags, as before.
+LIVE_INPUT = 2
 
 
 class BrowserError(Exception):
@@ -14141,6 +14147,9 @@ def browser_close(tab: str) -> None:
 class BrowserView:
     """One tab's screencast and input, over its own DevTools socket on a thread of its own."""
 
+    # The mouse button the app has down on the page, once it has pressed one.
+    held = None
+
     def __init__(self, tab: str, socket_url: str):
         self.tab, self.socket_url = tab, socket_url
         self.changed = threading.Condition()
@@ -14248,8 +14257,15 @@ class BrowserView:
         self.seen = time.monotonic()
         kind = fields.get("kind")
         x, y = self.point(float(fields.get("x") or 0), float(fields.get("y") or 0))
-        mouse = lambda kind_, at, **extra: self.call("Input.dispatchMouseEvent", type=kind_, x=at[0], y=at[1], **extra)
-        if kind in ("tap", "rightclick", "back", "forward", "reload", "navigate"):
+        modifiers = 0
+        for name in fields.get("modifiers") or []:
+            modifiers |= BROWSER_MODIFIERS.get(str(name), 0)
+        held_keys = {"modifiers": modifiers} if modifiers else {}
+        mouse = lambda kind_, at, **extra: self.call("Input.dispatchMouseEvent", type=kind_, x=at[0], y=at[1], **held_keys, **extra)
+        where = (float(fields.get("x") or 0), float(fields.get("y") or 0))
+        if self.held is None:
+            self.held = hermit_screen.Held(lambda button, at: self.act({"kind": "up", "x": at[0], "y": at[1], "button": button}))
+        if kind in ("tap", "rightclick", "down", "back", "forward", "reload", "navigate"):
             # The owner is using this tab, so it's the one in front, and the one Chrome draws.
             self.keep_in_front()
         if kind == "tap":
@@ -14264,6 +14280,18 @@ class BrowserView:
             mouse("mouseMoved", (x, y))
             mouse("mousePressed", (x, y), button="right", buttons=2, clickCount=1)
             mouse("mouseReleased", (x, y), button="right", buttons=0, clickCount=1)
+        elif kind == "down":
+            button = "right" if fields.get("button") == "right" else "left"
+            clicks = fields.get("clicks") if fields.get("clicks") in (1, 2, 3) else 1
+            if stuck := self.held.up():
+                mouse("mouseReleased", (x, y), button=stuck, buttons=0, clickCount=1)
+            mouse("mouseMoved", (x, y))
+            mouse("mousePressed", (x, y), button=button, buttons=2 if button == "right" else 1, clickCount=clicks)
+            self.held.down(button, where)
+        elif kind == "up":
+            button = self.held.up() or ("right" if fields.get("button") == "right" else "left")
+            clicks = fields.get("clicks") if fields.get("clicks") in (1, 2, 3) else 1
+            mouse("mouseReleased", (x, y), button=button, buttons=0, clickCount=clicks)
         elif kind == "copy":
             found = self.call("Runtime.evaluate", expression=COPY_SELECTION, returnByValue=True)
             return {"text": str(found.get("result", {}).get("result", {}).get("value") or "")[:20000]}
@@ -14279,6 +14307,16 @@ class BrowserView:
             # A finger's travel on the picture, so the page moves with it whatever its zoom.
             mouse("mouseWheel", (x, y), deltaX=float(fields.get("dx") or 0) / self.scale,
                   deltaY=float(fields.get("dy") or 0) / self.scale)
+        elif kind == "text" and fields.get("keys") is True:
+            # Typed at a keyboard: each letter is a key press, so a page's own shortcuts and games hear it too.
+            # What isn't on a plain keyboard (an accent, an emoji made of several parts) goes in whole.
+            for letter in re.findall(r"[ -~]|[^ -~]+", str(fields.get("text") or "")[:2000]):
+                if not " " <= letter <= "~":
+                    self.call("Input.insertText", text=letter)
+                    continue
+                code = ord(letter.upper()) if letter.isalnum() or letter == " " else 0
+                self.call("Input.dispatchKeyEvent", type="keyDown", key=letter, text=letter, windowsVirtualKeyCode=code)
+                self.call("Input.dispatchKeyEvent", type="keyUp", key=letter, windowsVirtualKeyCode=code)
         elif kind == "text":
             into = None
             if fields.get("paste") is True:
@@ -14286,12 +14324,13 @@ class BrowserView:
                 into = self.evaluate(FOCUSED_FIELD)
                 if not into:
                     raise BrowserError("Tap a field on the page first")
-            self.call("Input.insertText", text=str(fields.get("text") or "")[:2000])
+            self.call("Input.insertText", text=str(fields.get("text") or "")[:50_000 if into else 2000])
             if into:
                 return {"into": into}
         elif kind == "move":
-            # The trackpad's cursor, so a page sees hovering.
-            mouse("mouseMoved", (x, y))
+            # The trackpad's cursor, so a page sees hovering, or a drag while a button is down.
+            button = self.held.moved(where)
+            mouse("mouseMoved", (x, y), **({"button": button, "buttons": 2 if button == "right" else 1} if button else {}))
         elif kind == "fit":
             # The page laid out for the phone while someone watches, and put back when they leave.
             width, height = int(fields.get("width") or 0), int(fields.get("height") or 0)
@@ -14318,8 +14357,18 @@ class BrowserView:
         elif kind == "key" and (key := str(fields.get("key") or "")) in BROWSER_KEYS:
             code = BROWSER_KEYS[key]
             text = {"Enter": "\r", "Tab": "\t"}.get(key)
-            down = {"key": key, "code": key, "windowsVirtualKeyCode": code, "nativeVirtualKeyCode": code}
-            self.call("Input.dispatchKeyEvent", type="keyDown", **down, **({"text": text} if text else {}))
+            name = "Arrow" + key if key in ("Left", "Up", "Right", "Down") else key
+            down = {"key": " " if key == "Space" else name, "code": name, "windowsVirtualKeyCode": code,
+                    "nativeVirtualKeyCode": code, **held_keys}
+            text = " " if key == "Space" else text
+            self.call("Input.dispatchKeyEvent", type="keyDown", **down, **({"text": text} if text and not modifiers & 3 else {}))
+            self.call("Input.dispatchKeyEvent", type="keyUp", **down)
+        elif kind == "key" and re.fullmatch(r"[a-z0-9]", str(fields.get("key") or "")) and modifiers & 3:
+            # A shortcut on the page, such as select all or undo. The browser's own (a new tab, close) never reach it.
+            key = str(fields["key"])
+            down = {"key": key, "code": ("Digit" if key.isdigit() else "Key") + key.upper(),
+                    "windowsVirtualKeyCode": ord(key.upper()), "nativeVirtualKeyCode": ord(key.upper()), **held_keys}
+            self.call("Input.dispatchKeyEvent", type="rawKeyDown", **down)
             self.call("Input.dispatchKeyEvent", type="keyUp", **down)
         else:
             raise BrowserError("Unknown input")
@@ -14912,7 +14961,7 @@ def android_view(limit: int) -> "hermit_screen.ScreenView":
 
 
 def android_state() -> dict:
-    return {"on": integration_on("androidPhone"), **hermit_android.state()}
+    return {"on": integration_on("androidPhone"), **hermit_android.state(), "input": LIVE_INPUT}
 
 
 def android_loop() -> None:
@@ -14941,7 +14990,9 @@ def screen_state() -> dict:
     a new one, so a bridge launchd keeps running stops here and comes back with it. `restart` then tells the
     app it's on its way; a bridge run by hand says so and waits for a person. Not in its first half minute, so
     a wrong answer can't make it stop over and over."""
-    state = {"on": integration_on("macScreen"), **hermit_screen.status()}
+    # `boot` lets the app on this same Mac see that it's looking at itself, where moving the pointer to match the
+    # pointer would chase its own tail. macOS makes a new one each time it starts, so it names no one.
+    state = {"on": integration_on("macScreen"), **hermit_screen.status(), "input": LIVE_INPUT, "boot": hermit_screen.boot()}
     if state.get("restart") and under_launchd() and time.monotonic() - STARTED > SCREEN_SETTLE:
         print("screen: recording allowed since start, restarting to pick it up", flush=True)
         timer = threading.Timer(0.5, os._exit, [0])
@@ -15479,7 +15530,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(403, {"error": refusal})
             try:
                 if url.path == "/browser/tabs":
-                    return self.json(200, {"tabs": browser_tabs(), "bots": browser_bots()})
+                    return self.json(200, {"tabs": browser_tabs(), "bots": browser_bots(), "input": LIVE_INPUT})
                 after = int((query.get("after") or ["0"])[0] or 0)
                 seq, frame, (width, height) = browser_view((query.get("tab") or [""])[0]).next_frame(after)
             except (BrowserError, ValueError) as error:
@@ -16150,10 +16201,10 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/screen/ask":
                     hermit_screen.ask()
                     return self.json(200, screen_state())
-                hermit_screen.act(fields if isinstance(fields, dict) else {})
+                answer = hermit_screen.act(fields if isinstance(fields, dict) else {})
             except (hermit_screen.ScreenError, ValueError, TypeError) as error:
                 return self.json(503, {"error": str(error) or "The computer didn't take that"})
-            return self.json(200, {"ok": True})
+            return self.json(200, {"ok": True, **(answer or {})})
         if path in ("/android/setup", "/android/start", "/android/stop", "/android/input", "/android/bots"):
             if refusal := android_refusal(header):
                 return self.json(403, {"error": refusal})

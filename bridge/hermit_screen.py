@@ -38,9 +38,66 @@ IDLE = 12
 FRAME_WAIT = 5.0
 # Virtual key codes, which are the same on every Mac keyboard layout for these.
 KEYS = {"Enter": 36, "Backspace": 51, "Tab": 48, "Escape": 53, "Space": 49, "Left": 123, "Right": 124, "Down": 125,
-        "Up": 126, "a": 0, "c": 8, "v": 9, "x": 7, "z": 6, "w": 13, "q": 12, "f": 3, "t": 17, "n": 45, "r": 15, "l": 37}
+        "Up": 126, "Home": 115, "End": 119, "PageUp": 116, "PageDown": 121, "Delete": 117,
+        "F1": 122, "F2": 120, "F3": 99, "F4": 118, "F5": 96, "F6": 97, "F7": 98, "F8": 100, "F9": 101, "F10": 109,
+        "F11": 103, "F12": 111}
+# The rest are for shortcuts, where they sit on a US keyboard. Typed text goes as characters instead.
+KEYS |= {"a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
+         "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27,
+         "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41,
+         "\\": 42, ",": 43, "/": 44, "n": 45, "m": 46, ".": 47, "`": 50}
 MODIFIERS = {"shift": 1 << 17, "control": 1 << 18, "option": 1 << 19, "command": 1 << 20}
-MOVED, LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, LEFT_DRAGGED = 5, 1, 2, 3, 4, 6
+MOVED, LEFT_DOWN, LEFT_UP, RIGHT_DOWN, RIGHT_UP, LEFT_DRAGGED, RIGHT_DRAGGED = 5, 1, 2, 3, 4, 6, 7
+
+# A button held from the app is let go after this long without a word: the app says where the pointer is every
+# couple of seconds while one is down, so silence means its connection went, and a Mac left mid-drag is stuck.
+HELD_FOR = 8.0
+
+
+class Held:
+    """The mouse button a live view has down, let go by itself if nothing more is heard."""
+
+    def __init__(self, let_go, after: float | None = None):
+        self.let_go, self.after = let_go, after
+        self.lock = threading.Lock()
+        self.button, self.at, self.timer = None, (0.0, 0.0), None
+
+    def _wait(self) -> None:
+        if self.timer:
+            self.timer.cancel()
+        self.timer = threading.Timer(HELD_FOR if self.after is None else self.after, self._lost)
+        self.timer.daemon = True
+        self.timer.start()
+
+    def _lost(self) -> None:
+        at = self.at
+        if button := self.up():
+            try:
+                self.let_go(button, at)
+            except Exception as error:  # Nobody is waiting on this, and the page or the screen may be gone.
+                print(f"live view: button not let go: {type(error).__name__}", flush=True)
+
+    def down(self, button: str, at) -> None:
+        with self.lock:
+            self.button, self.at = button, at
+            self._wait()
+
+    def moved(self, at) -> str | None:
+        """The button that's down, if any, now at a new spot."""
+        with self.lock:
+            if self.button:
+                self.at = at
+                self._wait()
+            return self.button
+
+    def up(self) -> str | None:
+        with self.lock:
+            button, self.button = self.button, None
+            if self.timer:
+                self.timer.cancel()
+                self.timer = None
+            return button
+
 
 _libraries = None
 _load = threading.Lock()
@@ -269,6 +326,15 @@ def view(limit: int) -> ScreenView:
         return found
 
 
+def boot() -> str | None:
+    """What macOS calls this start of the computer: different on every Mac, and after every restart."""
+    try:
+        done = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"], capture_output=True, text=True, timeout=3)
+        return done.stdout.strip() or None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def wake() -> None:
     """Lights a sleeping display, as touching the mouse would, so the first picture isn't of a dark screen."""
     try:
@@ -283,9 +349,58 @@ def place(x: float, y: float, bounds: tuple[float, float, float, float]) -> tupl
     return (left + min(1.0, max(0.0, x)) * max(width - 1, 0), top + min(1.0, max(0.0, y)) * max(height - 1, 0))
 
 
-def act(fields: dict) -> None:
-    """The pointer and the keys: a click, a right-click, a drag, scrolling, typing and a named key, placed by
-    fractions of the picture. Only what's listed here: no other event can be asked for."""
+def pasteboard_count() -> int | None:
+    """How many times the clipboard has changed, which tells a copy that worked from one that didn't. None when
+    it can't be read."""
+    try:
+        ctypes.CDLL(ctypes.util.find_library("AppKit"))
+        objc = ctypes.CDLL(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype, objc.objc_getClass.argtypes = c_void_p, [c_char_p]
+        objc.sel_registerName.restype, objc.sel_registerName.argtypes = c_void_p, [c_char_p]
+        send = lambda result: ctypes.CFUNCTYPE(result, c_void_p, c_void_p)(("objc_msgSend", objc))
+        board = send(c_void_p)(objc.objc_getClass(b"NSPasteboard"), objc.sel_registerName(b"generalPasteboard"))
+        return int(send(c_long)(board, objc.sel_registerName(b"changeCount"))) if board else None
+    except (OSError, TypeError, AttributeError):
+        return None
+
+
+def pasteboard(text: str | None = None) -> str:
+    """The clipboard's words, or puts `text` there."""
+    environment = {"LANG": "en_US.UTF-8", "PATH": "/usr/bin:/bin"}
+    try:
+        if text is not None:
+            subprocess.run(["/usr/bin/pbcopy"], input=text.encode(), env=environment, timeout=5, check=True)
+            return text
+        done = subprocess.run(["/usr/bin/pbpaste", "-Prefer", "txt"], capture_output=True, env=environment, timeout=5, check=True)
+        return done.stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ScreenError("The computer's clipboard couldn't be used") from error
+
+
+def copied(press, wait: float = 1.0) -> str:
+    """What a copy put on the clipboard, once it's there. Never what was on it before: that isn't what was asked
+    for, and may be a password."""
+    before = pasteboard_count()
+    press()
+    deadline = time.monotonic() + wait
+    while before is not None and time.monotonic() < deadline:
+        if pasteboard_count() != before:
+            return pasteboard()[:200_000]
+        time.sleep(0.03)
+    return ""
+
+
+def _let_go(button: str, at) -> None:
+    act({"kind": "up", "x": at[0], "y": at[1], "button": button})
+
+
+held = Held(_let_go)
+
+
+def act(fields: dict) -> dict | None:
+    """The pointer and the keys: a click, a right-click, a drag, a button pressed, moved and let go, scrolling,
+    typing, a named key, and copy and paste. Placed by fractions of the picture. Only what's listed here: no
+    other event can be asked for."""
     found = libraries()
     if not found:
         raise ScreenError("This computer's screen can't be used from here")
@@ -301,16 +416,48 @@ def act(fields: dict) -> None:
             cg.CGEventPost(0, event)
             cf.CFRelease(event)
 
+    flags = 0
+    for name in fields.get("modifiers") or []:
+        flags |= MODIFIERS.get(str(name), 0)
+
     def mouse(kind: int, at: CGPoint, button: int = 0, clicks: int = 0) -> None:
         event = cg.CGEventCreateMouseEvent(None, kind, at, button)
         if event and clicks:
             cg.CGEventSetIntegerValueField(event, 1, clicks)
+        if event and flags:
+            cg.CGEventSetFlags(event, flags)
         post(event)
+
+    def press(key: str, flags: int) -> None:
+        for down in (True, False):
+            event = cg.CGEventCreateKeyboardEvent(None, KEYS[key], down)
+            if event:
+                cg.CGEventSetFlags(event, flags)
+            post(event)
 
     kind = fields.get("kind")
     at = spot(fields.get("x"), fields.get("y"))
+    where = (float(fields.get("x") or 0), float(fields.get("y") or 0))
+    clicks = fields.get("clicks") if fields.get("clicks") in (1, 2, 3) else 1
     if kind == "move":
+        button = held.moved(where)
+        mouse({"left": LEFT_DRAGGED, "right": RIGHT_DRAGGED}.get(button, MOVED), at, button=int(button == "right"))
+    elif kind == "down":
+        right = fields.get("button") == "right"
+        # Whatever was still down is let go first, so two views can't leave a button stuck.
+        if button := held.up():
+            mouse(RIGHT_UP if button == "right" else LEFT_UP, at, button=int(button == "right"), clicks=1)
         mouse(MOVED, at)
+        mouse(RIGHT_DOWN if right else LEFT_DOWN, at, button=int(right), clicks=clicks)
+        held.down("right" if right else "left", where)
+    elif kind == "up":
+        right = (held.up() or fields.get("button")) == "right"
+        mouse(RIGHT_UP if right else LEFT_UP, at, button=int(right), clicks=clicks)
+    elif kind in ("copy", "cut"):
+        return {"text": copied(lambda: press("c" if kind == "copy" else "x", MODIFIERS["command"]))}
+    elif kind == "paste":
+        pasteboard(str(fields.get("text") or "")[:200_000])
+        press("v", MODIFIERS["command"])
     elif kind == "tap":
         clicks = 2 if fields.get("clicks") == 2 else 1
         mouse(MOVED, at)
@@ -346,13 +493,6 @@ def act(fields: dict) -> None:
                 post(event)
             time.sleep(0.004)
     elif kind == "key" and (key := str(fields.get("key") or "")) in KEYS:
-        flags = 0
-        for name in fields.get("modifiers") or []:
-            flags |= MODIFIERS.get(str(name), 0)
-        for down in (True, False):
-            event = cg.CGEventCreateKeyboardEvent(None, KEYS[key], down)
-            if event:
-                cg.CGEventSetFlags(event, flags)
-            post(event)
+        press(key, flags)
     else:
         raise ScreenError("Unknown input")

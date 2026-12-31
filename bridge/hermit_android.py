@@ -43,7 +43,8 @@ IDLE = 15 * 60
 BOOT = 150
 WIDTH, HEIGHT = 1080, 2400
 KEYS = {"back": 4, "home": 3, "recents": 187, "enter": 66, "delete": 67, "tab": 61, "escape": 111,
-        "up": 19, "down": 20, "left": 21, "right": 22, "volume_up": 24, "volume_down": 25, "wake": 224}
+        "up": 19, "down": 20, "left": 21, "right": 22, "home_key": 122, "end_key": 123,
+        "page_up": 92, "page_down": 93, "forward_delete": 112, "volume_up": 24, "volume_down": 25, "wake": 224}
 PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+")
 
 
