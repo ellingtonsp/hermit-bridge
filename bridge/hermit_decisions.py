@@ -444,14 +444,16 @@ class DecisionStore:
         row = db.execute('SELECT id,revision FROM decisions WHERE session=? AND id=?', (session, *ident)).fetchone() if ident else None
         return self.token(row['id'], row['revision'], session) if row else None
 
-    def answers(self, session):
+    def answers(self, session, states=None):
+        """What each closed card says it was closed with. `states` keeps to some ways of closing one."""
+        states = tuple(states or DONE)
         with self.db(write=False) as db:
             result = {}
-            marks = ','.join('?' * len(DONE))
+            marks = ','.join('?' * len(states))
             rows = db.execute('SELECT v.id,v.revision,v.state,d.revision AS latest,d.reason,a.row_id FROM revisions v '
                               'JOIN decisions d ON d.session=v.session AND d.id=v.id '
                               'LEFT JOIN aliases a ON a.session=v.session AND a.id=v.id AND a.revision=v.revision '
-                              f'WHERE v.session=? AND v.state IN ({marks})', (session, *DONE)).fetchall()
+                              f'WHERE v.session=? AND v.state IN ({marks})', (session, *states)).fetchall()
             for row in rows:
                 label = (row['reason'] if row['latest'] == row['revision'] else '') or DONE[row['state']]
                 result[self.token(row['id'], row['revision'], session)] = label
