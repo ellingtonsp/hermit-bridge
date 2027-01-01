@@ -1,9 +1,9 @@
 {
  "version": "1.5",
- "build": 60,
- "file": "Hermit-1.5-60.dmg",
- "sha256": "7ae669ff44480e299961f3f30cb2bd4f9e6ae0486d3ddad9c59998115a0b19a8",
- "notes": "Quieter routines, richer cards with copy buttons, direct control in live views, and a key for each device",
- "size": 32966877,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-60/Hermit-1.5-60.dmg"
+ "build": 61,
+ "file": "Hermit-1.5-61.dmg",
+ "sha256": "68e2f11737840cf3f5badc4891127f5cd16ffd8c255aa401c8ed09596c3fd7b2",
+ "notes": "Siri tells you what's waiting, a page for how Hermes is doing, clearer Settings, and updates that wait for your bots",
+ "size": 33665629,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-61/Hermit-1.5-61.dmg"
 }
