@@ -768,6 +768,15 @@ def computer_refusal(header: str | None, thing: str) -> str | None:
     return None if device in allowed_devices("computer") else allowance_refusal("computer")
 
 
+def safety_refusal(header: str | None, why: str) -> str | None:
+    """Why this caller can't loosen what guards a bot, or None when its device is allowed the computer. A bot holds its
+    own key, and can trade it for a device key, so neither of those says the owner is asking."""
+    device = key_device(header)
+    if device is None:
+        return f"{why} It needs this device's own key. Give it one in Settings, under Devices."
+    return None if device in allowed_devices("computer") else f"{why} {allowance_refusal('computer')}"
+
+
 def sending_refusal(header: str | None) -> str | None:
     """Why this caller can't send as the owner, or None when its device is allowed to. Every way to send an email or
     make a calendar event through the bridge asks this first."""
@@ -1152,7 +1161,7 @@ class Watcher:
                 self.pending[payload["prompt_id"]] = payload
                 live_needs(self.session_id, payload, self.generation)
                 if time.time() - self.polled > 8:
-                    text = payload.get("description") or payload.get("question") or "A bot is waiting on you"
+                    text = prompt_words(payload) or "A bot is waiting on you"
                     threading.Thread(target=push, args=(self.profile, f"Needs your OK: {text}"),
                                      kwargs=approval_push(self.session_id, payload, self.generation), daemon=True).start()
             elif kind in ("approval.settled", "clarify.settled"):
@@ -1175,7 +1184,8 @@ class Watcher:
     def snapshot(self) -> dict:
         self.touched = self.polled = time.time()
         model = read_yaml(self.home / "config.yaml").get("model")
-        return {"running": self.running, "generation": self.generation, "pending": list(self.pending.values()),
+        # `choosesJobs` tells the app its choice of jobs is passed on here. An older bridge dropped it without a word.
+        return {"running": self.running, "generation": self.generation, "pending": list(self.pending.values()), "choosesJobs": True,
                 "context": self.context or None, "model": model.get("default") if isinstance(model, dict) else None,
                 "status": bot_status(self.home, bar_prefs(self.profile)), "apps": mini_apps(self.home, self.profile)}
 
@@ -1449,11 +1459,47 @@ def live_tool(session_id: str, tool: str | None, detail: str | None = None) -> N
     live_post(entry, live_payload(state), 5)
 
 
+def prompt_words(prompt: dict) -> str:
+    """What an approval or a question is about, for the places with room for a line."""
+    if jobs := prompt.get("jobs"):
+        names = [str(job["name"]) for job in jobs if isinstance(job, dict) and job.get("name")] if isinstance(jobs, list) else []
+        return f"Schedule {len(jobs)} jobs: {', '.join(names)}" if names else "Schedule some jobs"
+    return str(prompt.get("description") or prompt.get("question") or "")
+
+
+def one_tap(prompt: dict) -> bool:
+    """Whether a bare Allow can answer it. A question has to be typed, and several jobs in one approval have to be
+    read and chosen, which only the chat has room for."""
+    return "description" in prompt and not prompt.get("jobs")
+
+
+def kept_jobs(fields: dict, prompt: dict | None) -> dict:
+    """The jobs an Allow keeps, by their numbers in the approval, ready to pass to Hermes. Empty when the approval has
+    none to choose. Hermes refuses an Allow that doesn't name them, in words nobody would understand, so that and
+    anything malformed is refused here first. So are "session" and "always", with which Hermes would go on to save
+    later jobs without asking."""
+    jobs, choice = (prompt or {}).get("jobs"), fields.get("choice")
+    if "include" not in fields:
+        if jobs and choice != "deny":
+            raise VoiceError("Nothing was scheduled. Update Hermit, then open this chat to choose which jobs to keep.")
+        return {}
+    include = fields["include"]
+    # A list the bridge holds sets its own limit below. 1,000 is for one it doesn't, and far past any real list.
+    valid = (choice == "once" and isinstance(include, list) and include and (prompt is not None or len(include) <= 1000)
+             and all(type(number) is int and number > 0 for number in include) and len(set(include)) == len(include))
+    if valid and prompt is not None:
+        listed = {job.get("index") for job in jobs if isinstance(job, dict)} if isinstance(jobs, list) else set()
+        valid = listed.issuperset(include)
+    if not valid:
+        raise VoiceError("Nothing was scheduled, since that choice of jobs doesn't match the approval. Open the chat and try again.")
+    return {"include": include}
+
+
 def live_needs(session_id: str, payload: dict, generation: int | None) -> None:
-    """An approval carries what Allow and Deny on the activity need. A question needs typing, so it has neither."""
-    detail = str(payload.get("description") or payload.get("question") or "")[:120]
+    """An approval carries what Allow and Deny on the activity need, when one tap can answer it (`one_tap`)."""
+    detail = prompt_words(payload)[:120]
     private = about_private(detail, session_id)
-    answerable = "description" in payload and generation is not None and detail and not private
+    answerable = one_tap(payload) and generation is not None and detail and not private
     state = live_state("needs", "Needs your OK", "" if private else detail,
                        prompt=payload.get("prompt_id") if answerable else None,
                        generation=generation if answerable else None)
@@ -1536,9 +1582,10 @@ def live_begin(session_id: str) -> None:
 
 
 def approval_push(session_id: str, payload: dict, generation: int | None) -> dict:
-    """Allow and Deny on the notification. A question needs typing, so it opens the chat instead."""
-    if "description" not in payload or generation is None:
-        return {}
+    """Allow and Deny on the notification. What one tap can't answer (`one_tap`) has no buttons, and opens its chat.
+    Its session goes along either way: a tap opens that one, and `push` checks it for a private project."""
+    if not one_tap(payload) or generation is None:
+        return {"data": {"session": session_id}}
     return {"data": {"kind": "approval", "session": session_id, "prompt": payload.get("prompt_id"),
                      "generation": generation}, "category": "hermit.approval"}
 
@@ -1762,6 +1809,149 @@ def session_request(action: str, fields: dict) -> tuple[str, dict]:
             payload["confirm"] = fields["confirm"][:200]
         return "session.mutate", {"operation": "model", "payload": payload}
     raise ValueError("Hermit doesn't know that control.")
+
+
+# The slash commands any caller may run, by Hermes's own name for each: everyday chat, and what only reads. Where a
+# command does both, a test says which arguments are fine. Everything else can change what a bot may do without asking,
+# run a program or spend money, so it takes a device allowed the computer. So does what isn't known here: a command Hermes
+# adds later, and the owner's own shortcuts and plugins, which can stand for anything.
+def no_words(words: list[str]) -> bool:
+    return not words
+
+
+def starts_with(*allowed: str):
+    return lambda words: not words or words[0] in allowed
+
+
+SAFE_COMMANDS = {
+    **dict.fromkeys((
+        "help", "status", "context", "version", "whoami", "profile", "insights", "toolsets", "bundles", "diff", "agents",
+        "history", "title", "reasoning", "fast", "personality", "voice", "footer", "busy", "verbose", "plan", "learn",
+        "init", "moa", "blueprint", "review", "refine", "compress", "retry", "undo", "stop", "branch", "queue", "steer", "bg", "btw",
+        "deny"), lambda words: True),
+    # A loop whose prompt starts with a slash is run later as that command, by Hermes itself. Any such word counts, not
+    # only the first, since flags and intervals can come before the prompt.
+    "loop": lambda words: not any(word.startswith("/") for word in words),
+    # A goal's gate is a shell command Hermes runs.
+    "goal": lambda words: not words or words[0] != "gate",
+    # Which program runs the model, and so what guards its commands.
+    "model": lambda words: not any("runtime" in word for word in words),
+    "approve": lambda words: all(word in ("all", "once", "session", "ses", "jobs", "command") or re.fullmatch(r"[0-9,]+", word)
+                                 for word in words),
+    "approvals": no_words, "usage": no_words, "billing": no_words, "suggestions": no_words,
+    "skills": starts_with("pending", "diff", "reject", "deny", "drop"),
+    "memory": starts_with("pending", "reject", "deny", "drop"),
+    "debug": lambda words: set(words) <= {"local"},
+    "autoprune": lambda words: words in ([], ["status"]),
+    "curator": lambda words: words in ([], ["status"], ["list-archived"]),
+    "cron": starts_with("list"), "platforms": starts_with("list"),
+    "kanban": starts_with("help", "--help", "-h", "list", "ls", "show", "stats", "assignees", "context", "runs", "log", "diagnostics", "diag"),
+}
+# What lifts a pause, as the whole argument. Anything longer is the reason for one.
+PAUSE_LIFTERS = {"off", "resume", "stop", "disengage"}
+
+
+def built_in_command(name: str) -> str | None:
+    """Hermes's own name for a typed command, its aliases and spellings followed. "" for a name it has retired, which
+    only says what replaced it, and None for one that isn't Hermes's, or when Hermes can't be asked."""
+    try:
+        hermes_on_path()
+        from hermes_cli.commands import resolve_command, retired_command
+        found = resolve_command(name)
+        return found.name if found else "" if retired_command(name) else None
+    except Exception as error:
+        print(f"commands: {type(error).__name__}", flush=True)
+        return None
+
+
+def plain_command(name: str) -> str:
+    return name.lstrip("/").lower().replace("_", "-")
+
+
+def skill_commands(catalog) -> set[str]:
+    """The commands that only hand back a skill's text to send as a message. A name that's also a shortcut or a plugin's
+    isn't one, since Hermes runs those first."""
+    catalog = catalog if isinstance(catalog, dict) else {}
+    if catalog.get("plugin_discovery_error"):
+        return set()
+    taken = {plain_command(name) for part in ("canon", "plugin_commands") for name in catalog.get(part) or {}}
+    return {plain_command(name) for name in catalog.get("skills") or {}} - taken
+
+
+def command_needs(command: str, skills) -> str | None:
+    """What a slash command takes: None for any key, "device" for a device's own, "computer" for that allowance.
+    `skills` gives the names of skills, and is asked only for a name that isn't Hermes's."""
+    name, _, rest = (command.strip().lstrip("/") + " ").partition(" ")
+    words = rest.lower().split()
+    known = built_in_command(name)
+    if known == "pause":
+        return "computer" if " ".join(words) in PAUSE_LIFTERS else "device"
+    if known is None:
+        return None if plain_command(name) in skills() else "computer"
+    return None if known == "" or (known in SAFE_COMMANDS and SAFE_COMMANDS[known](words)) else "computer"
+
+
+def command_refusal(header: str | None, command: str, skills) -> str | None:
+    """Why this caller can't run a slash command, or None when it can."""
+    why = f"That command can change a safety setting or run something on your {host_word()}."
+    if built_in_command(command[1:].partition(" ")[0]) == "loop":
+        why = "A word starting with / in a loop can run a command later, and that could change a safety setting."
+    refusal = safety_refusal(header, why)
+    if refusal is None:
+        return None
+    needs = command_needs(command, skills)
+    return None if needs is None or (needs == "device" and key_device(header)) else refusal
+
+
+def cant_lift() -> str:
+    return f"Only a device allowed to use your {host_word()} can lift it."
+
+
+def mark_commands(header: str | None, commands: list[dict], catalog) -> None:
+    """Says which listed commands this caller can't run. The app leaves those out of its suggestions, and an older one
+    shows the reason where the description was."""
+    skills = skill_commands(catalog)
+    device = key_device(header)
+    if device in allowed_devices("computer"):
+        return
+    for command in commands:
+        needs = command_needs(command["name"], lambda: skills)
+        if needs == "computer" or (needs == "device" and device is None):
+            command.update(allowed=False, description=f"Only on a device allowed to use your {host_word()}" if needs == "computer"
+                           else "Only on a device with its own key")
+        elif needs == "device":
+            command["description"] = f"{command['description'].rstrip('. ')}. {cant_lift()}".lstrip(". ")
+
+
+# The answers that hold for one command or one chat. Any other, "always" above all, outlives the chat.
+PASSING_ANSWERS = ("once", "session", "deny", "approve", "approved", "allow")
+
+
+def answer_refusal(header: str | None, choice) -> str | None:
+    """Why this caller can't give this answer to an approval, or None when it can."""
+    if isinstance(choice, str) and choice.strip().lower() in PASSING_ANSWERS:
+        return None
+    return safety_refusal(header, "Always Allow changes a safety setting.")
+
+
+def offered_answers(header: str | None, prompts):
+    """What a turn waits on, without Always Allow for a caller that can't give it."""
+    if not isinstance(prompts, list) or answer_refusal(header, "always") is None:
+        return prompts
+    return [{**prompt, "choices": [choice for choice in prompt["choices"] if choice != "always"]}
+            if isinstance(prompt, dict) and prompt.get("kind") == "approval" and isinstance(prompt.get("choices"), list)
+            else prompt for prompt in prompts]
+
+
+def offered_in_run(header: str | None, raw: bytes) -> bytes:
+    """A run as Hermes described it, with `offered_answers` applied to what it waits on."""
+    try:
+        run = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(run, dict) or not run.get("pending_controls"):
+        return raw
+    return json.dumps({**run, "pending_controls": offered_answers(header, run["pending_controls"])}).encode()
 
 
 def session_reply(method: str, result) -> dict:
@@ -9789,10 +9979,10 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
     with lock:
         current = watchers.get(session_id)
     pending = list(current.pending.values()) if current else []
-    # An approval carries what Allow and Deny on a widget need. A question has to be typed, so it doesn't.
-    needs = [{"kind": "approval", "title": str(p.get("description") or p.get("question") or "")[:120],
+    # An approval carries what Allow and Deny on a widget need, unless one tap can't answer it.
+    needs = [{"kind": "approval", "title": prompt_words(p)[:120],
               **({"prompt": p["prompt_id"], "generation": current.generation}
-                 if "description" in p and p.get("prompt_id") and isinstance(current.generation, int) else {})}
+                 if one_tap(p) and p.get("prompt_id") and isinstance(current.generation, int) else {})}
              for p in pending] + needs
     working = (current is not None and current.running) or time.time() - activity.get(session_id, 0) < WORKING_SECONDS
     item = {"session": session_id, "unread": unread, "working": working, "needs": needs, "upcoming": upcoming}
@@ -10352,7 +10542,11 @@ def codex_credentials() -> tuple[str, str]:
 
 
 class VoiceError(Exception):
-    """A voice problem worded for the person using the app."""
+    """A voice problem worded for the person using the app. `code` is for one the app does something about."""
+
+    def __init__(self, message: str = "", code: str | None = None):
+        super().__init__(message)
+        self.code = code
 
 
 def voice_status() -> dict:
@@ -13933,7 +14127,7 @@ def overview_waiting(profiles: list[str]) -> dict[str, list[str]]:
         with lock:
             current = watchers.get(session_id)
         pending = list(current.pending.values()) if current else []
-        titles = [str(p.get("description") or p.get("question") or "an approval")[:120] for p in pending]
+        titles = [(prompt_words(p) or "an approval")[:120] for p in pending]
         titles += [str(need.get("title") or need.get("kind") or "a card")[:120] for need in needs]
         if titles:
             found.setdefault(profile, []).extend(titles)
@@ -15652,6 +15846,20 @@ def screen_state() -> dict:
 
 PROXY_BODY = 8_000_000
 PROXY_HEADERS = ("Content-Type", "Accept", "Idempotency-Key")
+# Everything the app changes through Hermes's own API. The rest of that API, such as deleting a chat, isn't passed on:
+# the key put in is the bot's real one, which opens all of it. Add a path here when the app starts using it.
+PROXY_CHANGES = re.compile(r"POST /api/sessions|PATCH /api/sessions/[^/]+|POST /v1/runs|POST /v1/runs/[^/]+/(stop|approval|clarify)"
+                           r"|POST /api/jobs|(PATCH|DELETE) /api/jobs/[^/]+|POST /api/jobs/[^/]+/(pause|resume|run)")
+
+
+def proxy_path(method: str, path: str) -> str | None:
+    """The path to ask Hermes for, or None for one it isn't asked. It's taken apart and written again, so what was
+    checked is what's sent, whatever was hidden in its escapes. Under /p/ is another bot's API."""
+    parts = [urllib.parse.unquote(part) for part in path.split("/")[1:]]
+    if parts[0] == "p" or any(part in ("", ".", "..") or "/" in part for part in parts):
+        return None
+    clean = "".join("/" + urllib.parse.quote(part, safe="@:!$&'()*+,;=~") for part in parts)
+    return clean if method == "GET" or PROXY_CHANGES.fullmatch(f"{method} {clean}") else None
 
 
 def body_length(headers) -> int | None:
@@ -15756,9 +15964,27 @@ class Handler(BaseHTTPRequestHandler):
         if len(data) > PROXY_BODY:
             self.json(413, {"error": {"message": "That's too large to send."}})
             return True
+        rest = proxy_path(self.command, rest)
+        if rest is None:
+            self.json(403, {"error": {"message": "Hermit doesn't pass that on to Hermes."}})
+            return True
+        header = self.headers.get("Authorization")
+        headers = {name: self.headers[name] for name in PROXY_HEADERS if self.headers.get(name)}
+        if re.fullmatch(r"/v1/runs/[^/]+/approval", rest):
+            try:
+                given = json.loads(data)
+            except (ValueError, RecursionError):
+                given = None
+            if not isinstance(given, dict):
+                self.json(400, {"error": {"message": "That request couldn't be read"}})
+                return True
+            if refusal := answer_refusal(header, given.get("choice")):
+                self.json(403, {"error": {"message": refusal}})
+                return True
+            # Written again, so Hermes can't read a different answer in it than the one checked here.
+            data, headers["Content-Type"] = json.dumps(given).encode(), "application/json"
         port, prefix = api_address(profile)
         key = api_key(homes()[profile])
-        headers = {name: self.headers[name] for name in PROXY_HEADERS if self.headers.get(name)}
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=900)
         try:
             connection.request(self.command, prefix + rest + (f"?{url.query}" if url.query else ""), body=data or None,
@@ -15769,8 +15995,8 @@ class Handler(BaseHTTPRequestHandler):
             print(f"hermes proxy: {type(error).__name__}", flush=True)
             self.json(502, {"error": {"message": "Hermes isn't answering."}})
             return True
-        if (self.command == "GET" and answer.status == 200
-                and re.fullmatch(r"/api/sessions/[^/]+/messages", rest)):
+        is_run = re.fullmatch(r"/v1/runs/[^/]+", rest)
+        if self.command == "GET" and answer.status == 200 and (is_run or re.fullmatch(r"/api/sessions/[^/]+/messages", rest)):
             try:
                 raw = answer.read()
             except (OSError, http.client.HTTPException):
@@ -15778,7 +16004,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(502, {"error": {"message": "Hermes isn't answering."}})
                 return True
             connection.close()
-            raw = hide_silence_rows(raw)
+            raw = offered_in_run(header, raw) if is_run else hide_silence_rows(raw)
             self.send_response(200)
             self.send_header("Content-Type", answer.getheader("Content-Type") or "application/json")
             if answer.getheader("Cache-Control"):
@@ -16013,7 +16239,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(401, {"error": "unauthorized"})
             if session_title(homes()[profile], session_id) is None:
                 return self.json(404, {"error": "not found"})
-            return self.guarded(lambda: watcher(profile, session_id).snapshot())
+            def waiting():
+                view = watcher(profile, session_id).snapshot()
+                return {**view, "pending": offered_answers(header, view.get("pending"))}
+            return self.guarded(waiting)
         if url.path == "/tidings":
             if not authorized(header):
                 return self.json(401, {"error": "unauthorized"})
@@ -16342,7 +16571,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             value = work()
         except VoiceError as error:  # written for people, so it's shown as it is
-            return self.json(409, {"error": {"message": str(error)}})
+            return self.json(409, {"error": {"message": str(error), **({"code": error.code} if error.code else {})}})
         except Exception as error:  # the app shows this message, so keep it free of internals
             print(f"gateway error: {getattr(self, 'command', '')} {urllib.parse.urlsplit(getattr(self, 'path', '')).path}: "
                   f"{type(error).__name__}: {error}", flush=True)
@@ -16644,6 +16873,11 @@ class Handler(BaseHTTPRequestHandler):
                 announce_device(device, moved=True)
                 return self.json(200, {"device": device, "token": token, "bots": [{"profile": name} for name in homes()]})
             if path == "/access/revoke":
+                # Any device may remove any other, so a stolen phone can be cut off with whatever is to hand. It only
+                # takes access away. A bot's key can't.
+                if not holds_device_key:
+                    return self.json(403, {"error": {"message": "Removing a device needs this device's own key. Give it one in "
+                                                                "Settings, under Devices."}})
                 if not revoke_device(str(fields.get("id") or "")):
                     return self.json(404, {"error": {"message": "That device isn't in the list."}})
                 return self.json(200, devices_view(header))
@@ -16651,6 +16885,10 @@ class Handler(BaseHTTPRequestHandler):
                 if fields["only"] and not holds_device_key:
                     # Or the device asking would shut itself out with the very request that asked.
                     return self.json(409, {"error": {"message": "Give this device its own key first."}})
+                # Any device may close the door on the shared keys. Opening it again is the safety setting.
+                if not fields["only"] and (refusal := safety_refusal(
+                        header, "Turning off Only these devices changes a safety setting.")):
+                    return self.json(403, {"error": {"message": refusal}})
                 with access_lock:
                     state = load_access()
                     state["only"] = fields["only"]
@@ -16719,6 +16957,10 @@ class Handler(BaseHTTPRequestHandler):
             fields = fields if isinstance(fields, dict) else {}
             if match.group(3) == "secret":
                 return self.file_action(lambda: add_server_secret(profile, name, fields))
+            if fields.get("allow") is True and key_device(header) is None:
+                # A bot writes the program, so its own key can't be what lets it run.
+                return self.json(403, {"error": {"message": "Letting a mini app run its program needs this device's own key. "
+                                                            "Give it one in Settings, under Devices."}})
             mark = fields.get("mark") if isinstance(fields.get("mark"), str) else None
             return self.file_action(lambda: allow_server(profile, name, fields.get("allow") is True, mark))
         if match := re.fullmatch(r"/bots/([a-z0-9_-]+)/bar(/values)?", path):
@@ -17144,6 +17386,16 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as error:
             return self.json(400, {"error": {"message": str(error)}})
 
+        if method == "slash.exec":
+            def skills() -> set[str]:
+                try:
+                    return skill_commands(watcher(profile, session_id).call("commands.catalog"))
+                except Exception as error:
+                    print(f"commands: {type(error).__name__}", flush=True)
+                    return set()
+            if refusal := command_refusal(header, params["command"], skills):
+                return self.json(403, {"error": {"message": refusal}})
+
         def act():
             watch = watcher(profile, session_id)
             if method == "session.mutate":
@@ -17156,7 +17408,19 @@ class Handler(BaseHTTPRequestHandler):
                     raise VoiceError("Wait for the bot to finish, then try again.")
                 params.update(request_id=str(uuid.uuid4()), expected_revision=state.get("revision"),
                               expected_generation=state.get("execution_generation"))
-            return session_reply(method, watch.call(method, **params))
+            name = params["command"][1:].partition(" ")[0] if method == "slash.exec" else ""
+            typed = built_in_command(name) or plain_command(name) if name else None
+            if typed == "approve" and any(prompt.get("jobs") for prompt in list(watch.pending.values())):
+                # Typed, it would schedule every job in the approval, unread.
+                raise VoiceError("Open the chat to choose which jobs to schedule.")
+            result = watch.call(method, **params)
+            reply = session_reply(method, result)
+            if typed == "pause" and reply.get("output") and key_device(header) not in allowed_devices("computer"):
+                # Hermes's own words end by saying how to lift it, which this device can't.
+                reply["output"] += f" {cant_lift()}"
+            if method == "commands.catalog":
+                mark_commands(header, reply["commands"], result)
+            return reply
         try:
             self.json(200, act())
         except VoiceError as error:
@@ -17172,6 +17436,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(401, {"error": "unauthorized"})
         if session_title(homes()[profile], session_id) is None:
             return self.json(404, {"error": "not found"})
+        if path == "/controls/respond" and fields.get("kind") != "clarify" and (
+                refusal := answer_refusal(header, fields.get("choice"))):
+            return self.json(403, {"error": {"message": refusal}})
 
         def act():
             watch = watcher(profile, session_id)
@@ -17183,9 +17450,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/controls/stop":
                 return watch.call("session.interrupt", execution_generation=watch.generation)
             identity = {"execution_generation": fields.get("generation"), "prompt_id": fields.get("prompt")}
+            prompt = str(fields.get("prompt") or "")
             if fields.get("kind") == "clarify":
-                return watch.call("clarify.respond", answer=str(fields.get("answer") or ""), **identity)
-            return watch.call("approval.respond", choice=str(fields.get("choice") or ""), **identity)
+                result = watch.call("clarify.respond", answer=str(fields.get("answer") or ""), **identity)
+            else:
+                kept = kept_jobs(fields, watch.pending.get(prompt))
+                result = watch.call("approval.respond", choice=str(fields.get("choice") or ""), **identity, **kept)
+            if isinstance(result, dict) and result.get("status") == "already_resolved":
+                # Another answer came first, so this one did nothing. It isn't waiting here any more either.
+                watch.pending.pop(prompt, None)
+                raise VoiceError("That was already answered.", code="already_answered")
+            return result
         self.guarded(act)
 
     def save_voice_key(self, header: str | None) -> None:
