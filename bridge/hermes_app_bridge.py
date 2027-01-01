@@ -2308,7 +2308,10 @@ def secret_allowed(name: str) -> bool:
         return False
     try:
         hermes_modules()
-        from tools.environments.local_env_policy import _is_hermes_internal_secret, _is_provider_env_blocklisted
+        try:
+            from terminal_backends.local_env_policy import _is_hermes_internal_secret, _is_provider_env_blocklisted
+        except ModuleNotFoundError:  # before Hermes 0.23.6
+            from tools.environments.local_env_policy import _is_hermes_internal_secret, _is_provider_env_blocklisted
         return not (_is_provider_env_blocklisted(name) or _is_hermes_internal_secret(name))
     except Exception:
         return False
@@ -3223,9 +3226,22 @@ def connectors(profile: str) -> list[dict]:
     return result
 
 
+def own_connectors() -> list[dict]:
+    try:
+        return json.loads((pathlib.Path(__file__).parent / "connectors.json").read_text())
+    except (OSError, ValueError):
+        return []
+
+
 def connector_catalog(profile: str) -> list[dict]:
-    """The connectors Hermes knows how to set up, with whether this bot already has each."""
+    """The connectors Hermes knows how to set up, with whether this bot already has each. Hermes dropped its own
+    list in 1.0 and answers with an empty one, so then it's Hermit's copy of that list."""
     entries = connector_rpc(profile, "mcp.catalog")["servers"]
+    if not entries:
+        has = connector_rpc(profile, "mcp.servers.list")["servers"]
+        names, urls = {row.get("name") for row in has}, {str(row.get("url") or "").rstrip("/") for row in has}
+        return [{"name": own["name"], "description": own["description"], "url": own["url"], "requires": [],
+                 "installed": own["name"] in names or own["url"].rstrip("/") in urls} for own in own_connectors()]
     result = []
     for entry in entries:
         transport = str(entry.get("transport") or "")
@@ -3241,8 +3257,14 @@ def connector_add(profile: str, fields: dict) -> dict:
     if not CONNECTOR_NAME.fullmatch(name):
         raise ValueError("Use a short name with letters, numbers and dashes")
     if fields.get("preset") is True:
-        # One of Hermes' own connectors, set up the way Hermes ships it.
-        return connector_rpc(profile, "mcp.servers.add", name=name, preset=name)
+        # One from the list: set up the way Hermes ships it, or from Hermit's copy when Hermes has no list.
+        if connector_rpc(profile, "mcp.catalog")["servers"]:
+            return connector_rpc(profile, "mcp.servers.add", name=name, preset=name)
+        own = next((entry for entry in own_connectors() if entry["name"] == name), None)
+        if not own:
+            raise ValueError("That connector isn't on the list any more")
+        return connector_rpc(profile, "mcp.servers.add", name=name,
+                             config={"url": own["url"], **({"auth": own["auth"]} if own["auth"] != "none" else {})})
     if not url.startswith("https://"):
         raise ValueError("Use the connector's https address")
     auth = fields.get("auth") if fields.get("auth") in ("oauth", "header", "none") else "oauth"
@@ -10453,10 +10475,17 @@ def named_instructions(persona: str, instructions: str, name: str | None, rules:
     return "\n\n".join(part for part in (opening, persona.strip(), rules, instructions.strip(), closing) if part)
 
 
+def hermes_persona() -> str:
+    try:
+        from speech.voice.live_policy import LIVE_PERSONA
+    except ModuleNotFoundError:  # before Hermes 0.23.6
+        from tools.voice_live import LIVE_PERSONA
+    return LIVE_PERSONA
+
+
 def voice_config(model: str, voice: str, instructions: str, name: str | None = None) -> dict:
     hermes_on_path()
-    from tools.voice_live import LIVE_PERSONA
-    return {"model": model, "instructions": named_instructions(LIVE_PERSONA, instructions, name),
+    return {"model": model, "instructions": named_instructions(hermes_persona(), instructions, name),
             "audio": {"output": {"voice": voice}}, "delegation": {"type": "client"}}
 
 
@@ -10578,8 +10607,7 @@ def live_persona() -> str:
     to have one gets its delegation rules in short."""
     try:
         hermes_on_path()
-        from tools.voice_live import LIVE_PERSONA
-        return LIVE_PERSONA
+        return hermes_persona()
     except ImportError:
         return ("You are Hermes, a calm and friendly voice assistant. Speak naturally and be clear and direct. "
                 "Delegate to the Hermes agent whenever the caller wants anything done or asks anything that needs "
@@ -10691,6 +10719,12 @@ def speech_part(config: dict, section: str, fallback: str | None) -> dict:
             "voice": named("voice", "voice_id")}
 
 
+def hermes_hears() -> bool:
+    """Whether this Hermes can write out speech. 0.23.6 moved that from `tools` to `speech`."""
+    return any((HOME / "hermes-agent" / file).exists()
+               for file in ("speech/transcription/transcriber.py", "tools/transcription_tools.py"))
+
+
 def mac_call_status() -> dict:
     models = front_models()
     config = read_yaml(HOME / "config.yaml")
@@ -10699,7 +10733,7 @@ def mac_call_status() -> dict:
     reason = None
     if not mac_calls_on():
         reason = "Switched off in Integrations"
-    elif not all((HOME / "hermes-agent/tools" / name).exists() for name in ("transcription_tools.py", "tts_tool.py")):
+    elif not hermes_hears() or not (HOME / "hermes-agent/tools/tts_tool.py").exists():
         reason = "Update Hermes on your Mac first"
     elif stt.get("enabled") is False:
         reason = "Turn on Hermes's speech-to-text on your Mac first"
@@ -10718,7 +10752,10 @@ import json, os, sys
 sys.path.insert(0, sys.argv[1])
 answers = os.fdopen(os.dup(1), "w", buffering=1)
 os.dup2(2, 1)  # whatever Hermes prints goes to the log, never into the answers
-from tools.transcription_tools import transcribe_audio
+try:
+    from speech.transcription.transcriber import transcribe_audio
+except ModuleNotFoundError:  # before Hermes 0.23.6
+    from tools.transcription_tools import transcribe_audio
 from tools.tts_tool import text_to_speech_tool
 for line in sys.stdin:
     try:
@@ -10862,7 +10899,7 @@ def dictation_status() -> dict:
     reason = None
     if not mac_dictation_on():
         reason = "Switched off in Integrations"
-    elif not (HOME / "hermes-agent/tools/transcription_tools.py").exists():
+    elif not hermes_hears():
         reason = f"Update Hermes on your {host_word()} first"
     elif stt.get("enabled") is False:
         reason = f"Turn on Hermes's speech-to-text on your {host_word()} first"

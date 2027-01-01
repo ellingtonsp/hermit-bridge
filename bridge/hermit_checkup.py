@@ -30,8 +30,13 @@ def read_json(path: pathlib.Path):
 
 def read_yaml(path: pathlib.Path) -> dict:
     try:
-        import yaml
-        found = yaml.safe_load(path.read_text())
+        try:
+            import yaml
+            load = yaml.safe_load
+        except ImportError:  # a newer Hermes ships ruamel.yaml and no PyYAML
+            from ruamel.yaml import YAML
+            load = YAML(typ="safe").load
+        found = load(path.read_text())
     except Exception:  # missing, unreadable or half written: the same as saying nothing
         return {}
     return found if isinstance(found, dict) else {}
