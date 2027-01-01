@@ -1,9 +1,9 @@
 {
  "version": "1.5",
- "build": 59,
- "file": "Hermit-1.5-59.dmg",
- "sha256": "143c05eb18b19ffbbbf1eb7d60e0f3ba32cbd8bbad53f0ff998a101b883f7859",
- "notes": "Fixes a crash when scrolling with a mouse wheel on macOS 27.",
- "size": 32605458,
- "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-59/Hermit-1.5-59.dmg"
+ "build": 60,
+ "file": "Hermit-1.5-60.dmg",
+ "sha256": "7ae669ff44480e299961f3f30cb2bd4f9e6ae0486d3ddad9c59998115a0b19a8",
+ "notes": "Quieter routines, richer cards with copy buttons, direct control in live views, and a key for each device",
+ "size": 32966877,
+ "url": "https://github.com/ellingtonsp/hermit-bridge/releases/download/mac-60/Hermit-1.5-60.dmg"
 }
