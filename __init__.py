@@ -1184,7 +1184,7 @@ def expand_kind(name: str, data) -> dict:
 # background service such as Hermes's gateway can't be given, so every one-to-one chat reached a bot as a bare
 # number (15 of 16, measured). The Contacts database itself is readable wherever Messages is, so it's read here,
 # read-only, and only for what's asked: the handles a bot passes in, or one name. Never the whole book, and
-# never more than a name and its numbers and emails. It answers only while Read messages is on in the app.
+# never more than a name and its numbers and emails. It answers only while Read and send messages is on in the app.
 
 CONTACTS_TOOL = "hermit_contacts"
 ADDRESS_BOOK = Path.home() / "Library" / "Application Support" / "AddressBook"
@@ -1305,8 +1305,8 @@ def handle_contacts(args, **_kwargs):
     args = args if isinstance(args, dict) else {}
     if not _messages_on():
         return json.dumps({"error": "The user has turned off bot access to Messages in the Hermit app (Settings → "
-                                    "Integrations), and Contacts goes with it. Don't try another way. Tell them "
-                                    "it's off, and that they can turn it on there."})
+                                    "Integrations → Read and send messages), and Contacts goes with it. Don't try "
+                                    "another way. Tell them it's off, and that they can turn it on there."})
     handles = [str(h).strip() for h in (args.get("handles") or []) if str(h).strip()][:MAX_LOOKUPS]
     query = _text(args.get("name"))
     if not handles and not query:
@@ -1922,8 +1922,8 @@ INTEGRATIONS = Path.home() / ".hermes" / "app-bridge" / "integrations.json"
 # What reaches Messages or Notes on the Mac. This catches ordinary use, the way the skills work.
 # It isn't a sandbox: a bot with a terminal could still find another way in.
 GUARDED = {
-    "messagesRead": (re.compile(r"\bimsg\b|chat\.db|Library/Messages", re.IGNORECASE), "Messages"),
-    "notes": (re.compile(r"\bmemo\b|NoteStore|com\.apple\.notes|application \"Notes\"", re.IGNORECASE), "Notes"),
+    "messagesRead": (re.compile(r"\bimsg\b|chat\.db|Library/Messages", re.IGNORECASE), "Messages", "Read and send messages"),
+    "notes": (re.compile(r"\bmemo\b|NoteStore|com\.apple\.notes|application \"Notes\"", re.IGNORECASE), "Notes", "Notes"),
 }
 
 
@@ -1951,9 +1951,9 @@ def blocked(args, tool_name=None):
             args = {key: value for key, value in args.items() if key not in PROSE[tool_name]}
     text = json.dumps(args) if not isinstance(args, str) else args
     allowed = _integrations()
-    for key, (pattern, app) in GUARDED.items():
+    for key, (pattern, app, switch) in GUARDED.items():
         if allowed.get(key) is not True and pattern.search(text):
-            return (f"The user has turned off bot access to {app} in the Hermit app (Settings → Integrations). "
+            return (f"The user has turned off bot access to {app} in the Hermit app (Settings → Integrations → {switch}). "
                     "Don't try another way. Tell them it's off, and that they can turn it on there.")
     return None
 
