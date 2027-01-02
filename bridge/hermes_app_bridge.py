@@ -2464,6 +2464,15 @@ def read_state(path: pathlib.Path) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def strict_state(path: pathlib.Path, *parts: str) -> dict:
+    """`read_state` for a check that must fail and not guess: raises on a file that can't be read, or isn't the object it
+    should be. `parts` are the values in it that are objects themselves."""
+    value = read_json(path)
+    if not isinstance(value, dict) or any(not isinstance(value.get(part, {}), dict) for part in parts):
+        raise ValueError(f"{path.name} isn't what it should be")
+    return value
+
+
 def write_json(path: pathlib.Path, value: dict | list) -> None:
     # A temporary file of its own, so two writers can never trip over one name. Private from the start.
     handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -6481,17 +6490,18 @@ def card_rows(database: pathlib.Path, since: float) -> list[tuple]:
     return [row for row in kept[2] if row[3] > since]
 
 
-def recent_cards(since: float) -> list[tuple]:
+def recent_cards(since: float, strict: bool = False) -> list[tuple]:
     """Every card in any bot's chats since `since`, newest first: (profile, session, message id, card, time).
-    A card updated in place, or written again when a chat was compacted, comes once."""
+    A card updated in place, or written again when a chat was compacted, comes once. `strict` raises when a bot's
+    chats can't be read, in place of leaving them out."""
     found = []
     for profile, home in homes().items():
         with DecisionStore(home).keep() as store:
-            found += bot_cards(profile, home, since, store)
+            found += bot_cards(profile, home, since, store, strict)
     return found
 
 
-def bot_cards(profile: str, home: pathlib.Path, since: float, store: DecisionStore) -> list[tuple]:
+def bot_cards(profile: str, home: pathlib.Path, since: float, store: DecisionStore, strict: bool = False) -> list[tuple]:
     seen, found, database = set(), [], home / "state.db"
     if (home / "hermit/decisions.sqlite3").exists():
         for record in store.managed_cards(since):
@@ -6500,6 +6510,8 @@ def bot_cards(profile: str, home: pathlib.Path, since: float, store: DecisionSto
     try:
         rows = card_rows(database, since) if database.exists() else []
     except sqlite3.Error:
+        if strict:
+            raise
         return found
     for row_id, session_id, content, stamp in rows:
         try:
@@ -6522,11 +6534,11 @@ def bot_cards(profile: str, home: pathlib.Path, since: float, store: DecisionSto
     return found
 
 
-def subject_cards(since: float):
+def subject_cards(since: float, strict: bool = False):
     """The cards that belong to a project: those whose bot named a subject, and those the backfill sorted
     into one. The card comes with its subject filled in either way."""
-    assigned = load_card_projects()["assigned"]
-    for profile, session_id, row_id, card, stamp in recent_cards(since):
+    assigned = (strict_state(CARD_PROJECTS, "assigned").get("assigned") or {}) if strict else load_card_projects()["assigned"]
+    for profile, session_id, row_id, card, stamp in recent_cards(since, strict):
         if not subject_slug(card.get("subject")):
             name = assigned.get(card_key(profile, row_id))
             if not name:
@@ -9918,11 +9930,11 @@ def private_names(store: dict) -> set[str]:
     return names | {short for n in names if len(short := re.sub(r"\b(19|20)\d\d\b", "", n).strip()) >= 4}
 
 
-def private_rows(since: float, names: set[str]) -> tuple[dict[str, bool], set[str]]:
+def private_rows(since: float, names: set[str], strict: bool = False) -> tuple[dict[str, bool], set[str]]:
     """By chat, whether every card there since then that names a project names a private one; and the private
     cards' titles."""
     chats, titles = {}, set()
-    for _profile, session_id, _row, card, _at in subject_cards(since):
+    for _profile, session_id, _row, card, _at in subject_cards(since, strict):
         private = subject_slug(card.get("subject")) in names
         chats[session_id] = chats.get(session_id, True) and private
         if private and card.get("title"):
@@ -9957,6 +9969,28 @@ def private_preview(session_id: str, database: pathlib.Path, needs: list[dict], 
     said = spaced(" ".join([*(str(n.get("title") or "") for n in needs), *(f"{prompt_words(p)} {p.get('command') or ''}" for p in pending),
                             str((row or [""])[0])[:600]]))
     return any(f" {n} " in said for n in names)
+
+
+MAX_PRIVATE_CHECK = 1_000_000
+
+
+def private_words(session_id: str, texts: list[str], titles: list[str]) -> bool:
+    """Whether what a phone is about to hand its watch is about a private project. The phone sends the very words, whole,
+    so one that arrives meanwhile is neither shown nor missed. `titles` are its cards', which name their project apart
+    from their words. Raises on a file or a chat that can't be read, where a notification would go on: the phone then shows nothing."""
+    strict_state(CARD_PROJECTS, "assigned")
+    if not isinstance(strict_state(INTEGRATIONS).get("subjects", True), bool):
+        raise ValueError("The Projects switch isn't on or off")
+    if not all(isinstance(project, dict) for project in strict_state(PROJECTS, "projects").get("projects", {}).values()):
+        raise ValueError("A project isn't what it should be")
+    if not integration_on("subjects") or not (names := private_names(load_projects())):
+        return False
+    if any(f" {n} " in said for said in map(spaced, texts + titles) for n in names):
+        return True
+    known = private_rows(time.time() - SUBJECT_DAYS * 86400, names, strict=True)[1]
+    if any(title[:120] in known for title in titles):
+        return True
+    return private_rows(time.time() - FRESH_CARD_SECONDS, names, strict=True)[0].get(session_id, False)
 
 
 OWNER_SAYS = {"wrong": "wrong", "done": "done", "behind": "not this", "skip": "this doesn't matter", "open": "not done yet"}
@@ -18631,6 +18665,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.live_register(header)
         if path == "/inbox/state" or path == "/inbox/read" or path == "/inbox/close" or path == "/inbox/move":
             return self.inbox(path, header)
+        if path == "/private-check":
+            data = self.body(MAX_PRIVATE_CHECK)
+            if len(data) > MAX_PRIVATE_CHECK:
+                return self.json(413, {"error": {"message": "That's too long to check."}})
+            try:
+                fields = json.loads(data)
+            except ValueError:
+                fields = None
+            fields = fields if isinstance(fields, dict) else {}
+            profile = str(fields.get("profile") or "")
+            if profile not in homes() or not authorized(header, profile):
+                return self.json(401, {"error": "unauthorized"})
+            session, texts, titles = (fields.get(name) for name in ("session", "texts", "titles"))
+            if not (isinstance(session, str) and session and all(isinstance(many, list) and all(isinstance(one, str) for one in many)
+                                                                 for many in (texts, titles))):
+                return self.json(400, {"error": {"message": "That request couldn't be read"}})
+            if session_title(homes()[profile], session) is None:
+                # Never a 404, which a phone takes for a bridge too old to have this.
+                return self.json(409, {"error": {"message": "That chat isn't one of this bot's."}})
+            return self.guarded(lambda: {"private": private_words(session, texts, titles)})
         if path == "/voice/key":
             return self.save_voice_key(header)
         if path == "/voice/session":
