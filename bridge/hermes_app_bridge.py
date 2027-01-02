@@ -9939,8 +9939,9 @@ def about_private(text: str, session_id: str | None = None) -> bool:
     return bool(session_id) and private_rows(time.time() - FRESH_CARD_SECONDS, names)[0].get(session_id, False)
 
 
-def private_preview(session_id: str, database: pathlib.Path, needs: list[dict]) -> bool:
-    """Whether a chat's line on a widget would show something private: what waits there, or its last reply."""
+def private_preview(session_id: str, database: pathlib.Path, needs: list[dict], pending: list[dict] = ()) -> bool:
+    """Whether a chat's line on a widget would show something private: what waits there, or its last reply. `pending` is
+    each approval whole, since a need's title is cut short and leaves out the command, which a watch shows."""
     if not integration_on("subjects") or not (names := private_names(load_projects())):
         return False
     if time.time() - private_titles_cache["at"] > 60:
@@ -9953,7 +9954,8 @@ def private_preview(session_id: str, database: pathlib.Path, needs: list[dict]) 
                                      "and trim(coalesce(content,''))!='' order by timestamp desc, id desc limit 1", (session_id,)).fetchone()
     except sqlite3.Error:
         row = None
-    said = spaced(" ".join([*(str(n.get("title") or "") for n in needs), str((row or [""])[0])[:600]]))
+    said = spaced(" ".join([*(str(n.get("title") or "") for n in needs), *(f"{prompt_words(p)} {p.get('command') or ''}" for p in pending),
+                            str((row or [""])[0])[:600]]))
     return any(f" {n} " in said for n in names)
 
 
@@ -11391,7 +11393,7 @@ def inbox_item(profile: str, session_id: str, state: dict) -> dict:
              for p in pending] + needs
     working = (current is not None and current.running) or time.time() - activity.get(session_id, 0) < WORKING_SECONDS
     item = {"session": session_id, "unread": unread, "working": working, "needs": needs, "upcoming": upcoming}
-    if (needs or unread) and private_preview(session_id, homes()[profile] / "state.db", needs):
+    if (needs or unread) and private_preview(session_id, homes()[profile] / "state.db", needs, pending):
         item["private"] = True  # the widgets leave out what it says
     if working and (step := steps.get(session_id)):
         item.update(step)
